@@ -9,7 +9,7 @@ import { cn } from "./lib/utils";
 import { Avatar, ToastProvider, useToast } from "./components/ui";
 import { BrandWordmark } from "./components/common/BrandWordmark";
 import type { Assignment, Course, Submission, User } from "./types/models";
-import { assignmentService, courseService, extractErrorMessage, submissionService } from "./services/api";
+import { assignmentService, courseService, extractErrorMessage, SESSION_EXPIRED_EVENT, submissionService } from "./services/api";
 import { getProfile, signOut } from "./services/auth";
 import { NamePrompt } from "./components/common/NamePrompt";
 import { NotificationBell } from "./components/common/NotificationBell";
@@ -105,6 +105,20 @@ function AppProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     if (sessionStorage.getItem("tg_access_token")) void refreshSession();
     else setLoading(false);
+  }, []);
+
+  useEffect(() => {
+    const onExpired = () => {
+      signOut();
+      setUserState(null);
+      setPeople([]);
+      setCourses([]);
+      setAssignments([]);
+      setJoinedCourseIds([]);
+      setSubmissions([]);
+    };
+    window.addEventListener(SESSION_EXPIRED_EVENT, onExpired);
+    return () => window.removeEventListener(SESSION_EXPIRED_EVENT, onExpired);
   }, []);
 
   const setUser = (nextUser: User | null) => {

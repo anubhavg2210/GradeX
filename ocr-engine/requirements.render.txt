@@ -1,0 +1,14 @@
+# Lightweight Render requirements for cloud OCR (Gemini Vision + OCR.space)
+# Use this on 512 MB Render instances where PaddlePaddle / PyTorch exceed memory or disk limits:
+#   Build Command: pip install -r requirements.render.txt
+#   Env vars: OCR_PRELOAD_MODELS=false, OCR_ENABLE_LOCAL_PADDLE=false,
+#             OCR_SPACE_API_KEY=<key>, OCR_VISION_API_KEY=<key>
+pymupdf>=1.24.0
+pydantic>=2.0.0
+opencv-python-headless>=4.8.0
+numpy>=1.24.0
+pillow>=10.0.0
+fastapi>=0.115.0
+uvicorn>=0.30.0
+python-multipart>=0.0.9
+httpx>=0.27.0

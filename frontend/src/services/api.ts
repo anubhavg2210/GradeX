@@ -9,12 +9,25 @@ import type {
   SubmissionState,
 } from "../types/models";
 
+export const SESSION_EXPIRED_EVENT = "tg:session-expired";
+
+/**
+ * Normalize VITE_API_BASE_URL so callers may set either the backend origin
+ * (e.g. "https://gradex-tekh.onrender.com") or a full "/api/v1" base URL
+ * without duplicating "/api/v1". Falls back to relative "/api/v1" for Vite dev proxy.
+ */
+export function resolveApiBaseUrl(raw?: string): string {
+  const trimmed = (raw ?? "").trim().replace(/\/+$/, "");
+  if (!trimmed) return "/api/v1";
+  if (trimmed.endsWith("/api/v1")) return trimmed;
+  if (trimmed.endsWith("/api")) return `${trimmed}/v1`;
+  return `${trimmed}/api/v1`;
+}
+
 // Base API Axios instance
 export const api = axios.create({
-  // Relative by default so the Vite dev proxy (vite.config.ts) forwards /api to FastAPI on the same origin,
-  // avoiding a cross-origin preflight the backend does not handle. Set VITE_API_BASE_URL to override.
-  baseURL: import.meta.env.VITE_API_BASE_URL || "/api/v1",
-  timeout: 20000,
+  baseURL: resolveApiBaseUrl(import.meta.env.VITE_API_BASE_URL),
+  timeout: 45_000,
   headers: { "Content-Type": "application/json" },
 });
 
@@ -23,6 +36,21 @@ api.interceptors.request.use((config) => {
   if (token) config.headers.Authorization = `Bearer ${token}`;
   return config;
 });
+
+api.interceptors.response.use(
+  (response) => response,
+  (error) => {
+    if (
+      axios.isAxiosError(error) &&
+      error.response?.status === 401 &&
+      sessionStorage.getItem("tg_access_token")
+    ) {
+      sessionStorage.removeItem("tg_access_token");
+      window.dispatchEvent(new Event(SESSION_EXPIRED_EVENT));
+    }
+    return Promise.reject(error);
+  }
+);
 
 // --------------------------------------------------------------------------
 // Backend Response DTOs
@@ -566,6 +594,12 @@ export function extractErrorMessage(error: unknown, fallback: string = "An error
       return String(detail.message);
     }
     if (error.response?.data?.message) return String(error.response.data.message);
+    if (error.code === "ECONNABORTED") {
+      return "Request timed out while waiting for the server. If the service is waking up, please try again.";
+    }
+    if (!error.response) {
+      return "Could not reach the backend server. Check your connection or try again shortly.";
+    }
     if (error.message) return error.message;
   }
   if (error instanceof Error) return error.message;

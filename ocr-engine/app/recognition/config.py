@@ -88,6 +88,13 @@ class RecognitionConfig(BaseModel):
             "regions with TrOCR only. 'degraded': no models."
         ),
     )
+    enable_local_paddle: bool = Field(
+        default_factory=lambda: _env_bool("OCR_ENABLE_LOCAL_PADDLE", True),
+        description=(
+            "Load local PaddleOCR fallback/engine (env OCR_ENABLE_LOCAL_PADDLE). Set to false on low-memory "
+            "(e.g. 512 MB) cloud instances when relying on cloud OCR (Vision LLM / OCR.space)."
+        ),
+    )
 
     # Vision-LLM page reader (Gemini): math -> LaTeX, tables, diagrams/graphs, any language/script.
     # Runs before the OCR engines above whenever a key is configured; any failure falls back to them.
