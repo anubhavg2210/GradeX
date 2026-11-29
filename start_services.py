@@ -6,38 +6,41 @@ Supervisor script to run and monitor all TrustGrade services:
 - Frontend: port 5173
 """
 import os
+import shutil
 import signal
 import subprocess
 import sys
 import time
 
-PYTHON = r"C:\beta-07\.venv\Scripts\python.exe"
-NPX = r"C:\Program Files\nodejs\npx.cmd"
-LOGS_DIR = r"C:\beta-07\logs"
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+VENV_PYTHON = os.path.join(BASE_DIR, ".venv", "Scripts", "python.exe")
+PYTHON = VENV_PYTHON if os.path.exists(VENV_PYTHON) else sys.executable
+NPX = shutil.which("npx.cmd") or shutil.which("npx") or r"C:\Program Files\nodejs\npx.cmd"
+LOGS_DIR = os.path.join(BASE_DIR, "logs")
 
 SERVICES = [
     {
         "name": "backend",
         "cmd": [PYTHON, "-m", "uvicorn", "app.main:app", "--host", "127.0.0.1", "--port", "8000"],
-        "cwd": r"C:\beta-07\backend",
+        "cwd": os.path.join(BASE_DIR, "backend"),
         "port": 8000,
     },
     {
         "name": "ocr-engine",
         "cmd": [PYTHON, "-m", "uvicorn", "app.api.app:app", "--host", "127.0.0.1", "--port", "8001"],
-        "cwd": r"C:\beta-07\ocr-engine",
+        "cwd": os.path.join(BASE_DIR, "ocr-engine"),
         "port": 8001,
     },
     {
         "name": "ai-engine",
         "cmd": [PYTHON, "-m", "uvicorn", "app.server:app", "--host", "127.0.0.1", "--port", "8002"],
-        "cwd": r"C:\beta-07\ai-engine",
+        "cwd": os.path.join(BASE_DIR, "ai-engine"),
         "port": 8002,
     },
     {
         "name": "frontend",
         "cmd": [NPX, "vite", "--port", "5173", "--strictPort"],
-        "cwd": r"C:\beta-07\frontend",
+        "cwd": os.path.join(BASE_DIR, "frontend"),
         "port": 5173,
     },
 ]
