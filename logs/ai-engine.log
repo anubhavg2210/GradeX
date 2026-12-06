@@ -9,3 +9,9 @@ INFO:     127.0.0.1:61799 - "GET /health HTTP/1.1" 200 OK
 No course materials provided or retrieved for topic 'ai assistant'; using topic-only mode
 LLM provider openrouter:google/gemma-4-31b-it:free failed for generate_structured[_GeneratedAssignmentResponse] (LLMRateLimitError): openrouter rate limit exceeded: {"error":{"message":"Provider returned error","code":429,"metadata":{"raw":"google/gemma-4-31b-it:free is temporarily rate-limited upstream. Please retry shortly, or ad
 INFO:     127.0.0.1:60544 - "POST /v1/assignments/generate HTTP/1.1" 200 OK
+LLM provider openrouter:google/gemma-4-31b-it:free failed for generate_structured[_GeneratedAssignmentResponse] (LLMRateLimitError): openrouter rate limit exceeded: {"error":{"message":"Provider returned error","code":429,"metadata":{"raw":"google/gemma-4-31b-it:free is temporarily rate-limited upstream. Please retry shortly, or ad
+INFO:     127.0.0.1:50611 - "POST /v1/assignments/generate HTTP/1.1" 200 OK
+No course materials provided or retrieved for topic 'Basic arithmetic'; using topic-only mode
+LLM provider openrouter:google/gemma-4-31b-it:free failed for generate_structured[_GeneratedAssignmentResponse] (LLMRateLimitError): openrouter rate limit exceeded: {"error":{"message":"Provider returned error","code":429,"metadata":{"raw":"google/gemma-4-31b-it:free is temporarily rate-limited upstream. Please retry shortly, or ad
+LLM returned output that failed schema validation
+INFO:     127.0.0.1:56812 - "POST /v1/assignments/generate HTTP/1.1" 502 Bad Gateway
