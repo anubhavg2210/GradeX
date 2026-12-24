@@ -162,6 +162,7 @@ class AssignmentGenerator:
     def parse_question_paper(self, request: QuestionPaperParseRequest) -> AssignmentDraft:
         """Extract structured questions and expected answers from teacher-reviewed paper OCR text."""
         context_text = (request.course_materials or "").strip()
+        source_refs: List[SourceReference] = []
         if not context_text and self.retriever is not None and request.course_id != "default":
             retrieval_res = self.retriever.retrieve(
                 query=f"{request.title or ''} {request.paper_text[:500]}",
@@ -170,7 +171,9 @@ class AssignmentGenerator:
                 similarity_threshold=0.05,
             )
             if retrieval_res.chunks:
-                context_text = ContextBuilder.build(retrieval_res.chunks)
+                context_text = ContextBuilder().build_context_block(retrieval_res.chunks)
+                source_refs = ContextBuilder.to_source_references(retrieval_res.chunks)
+        grounded = bool(context_text)
         prompt = prompts.build_question_paper_parse_prompt(
             paper_text=request.paper_text,
             total_marks=request.total_marks,
@@ -181,7 +184,9 @@ class AssignmentGenerator:
         llm_response = self.gemini_client.generate_structured(
             prompt=prompt,
             response_schema=_GeneratedAssignmentResponse,
-            system_instruction=prompts.SYSTEM_INSTRUCTION_GENERATOR,
+            system_instruction=(
+                prompts.SYSTEM_ASSIGNMENT_GENERATOR if grounded else prompts.SYSTEM_ASSIGNMENT_GENERATOR_TOPIC_ONLY
+            ),
         )
         resolved_total = request.total_marks
         if resolved_total is None:
@@ -193,8 +198,8 @@ class AssignmentGenerator:
             topic=request.title or llm_response.title or "Uploaded Question Paper",
             total_marks=resolved_total,
             context_text=context_text or request.paper_text[:15_000],
-            source_refs=[],
-            grounded=bool(context_text),
+            source_refs=source_refs,
+            grounded=grounded,
             preserve_question_marks=True,
             syllabus=request.syllabus,
         )

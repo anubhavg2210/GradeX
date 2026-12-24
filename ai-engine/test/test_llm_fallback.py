@@ -241,6 +241,25 @@ def test_image_calls_skip_groq_text_only_and_fall_through_to_openrouter_then_gem
     gemini.client.generate_structured.assert_called_once()
 
 
+def test_openai_compatible_client_rejects_truncated_finish_reason():
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "finish_reason": "length",
+                        "message": {"content": '{"answer": "partial", "score": 1.0}'},
+                    }
+                ]
+            },
+        )
+
+    client = _oa_client(handler)
+    with pytest.raises(LLMAPIError, match="incomplete"):
+        client.generate_structured("prompt", _Out)
+
+
 # ---------------------------------------------------------------------------
 # GeminiClient retry policy
 # ---------------------------------------------------------------------------

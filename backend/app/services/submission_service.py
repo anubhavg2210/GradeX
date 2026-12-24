@@ -322,23 +322,17 @@ class SubmissionService:
         if not file_bytes.startswith(b"%PDF-"):
             raise SubmissionValidationError("invalid_pdf_header", "File content does not start with valid PDF magic bytes.")
 
-        # 1. Verify student has access to the published assignment
-        # get_for raises AssignmentNotFoundError if assignment is draft or inaccessible
-        assignment = await asyncio.to_thread(
-            self.assignment_service.get_for, student, assignment_id, access_token=access_token
+        # 1. Verify student access + check any existing submission concurrently
+        assignment, student_subs = await asyncio.gather(
+            asyncio.to_thread(self.assignment_service.get_for, student, assignment_id, access_token=access_token),
+            asyncio.to_thread(self.repo.list_by_student, student.id, access_token=access_token),
         )
         if not assignment:
             raise SubmissionNotFoundError("Assignment not found or inaccessible")
 
-        submission_id = uuid4()
-
         # 1b. Resubmission: one submission per student per assignment. Refuse before any OCR
         #     work if grading has started; otherwise remember the old OCR job to cancel later.
-        previous = next(
-            (s for s in await asyncio.to_thread(self.repo.list_by_student, student.id, access_token=access_token)
-             if s.assignment_id == assignment_id),
-            None,
-        )
+        previous = next((s for s in student_subs if s.assignment_id == assignment_id), None)
         if previous is not None and not _is_replaceable(previous.status):
             raise SubmissionValidationError(
                 "already_submitted",
@@ -361,21 +355,55 @@ class SubmissionService:
 
         submission_id = previous.id if previous is not None else uuid4()
 
-        # 2. Submit to OCR service
-        try:
-            job_resp = await self.ocr_client.submit_pdf(
-                file_bytes=file_bytes,
-                filename=filename,
-                submission_id=str(submission_id),
-                run_async=True,
-            )
-            ocr_job_id = job_resp.job_id
-            initial_status = "ocr_queued"
-        except OCRInvalidFileError as e:
-            raise SubmissionValidationError("ocr_file_rejected", str(e)) from e
-        except OCRError as e:
-            logger.error("OCR service failed to accept submission: %s", type(e).__name__)
-            raise
+        upload_pdf = getattr(self.repo, "upload_pdf", None)
+        set_pdf_path = getattr(self.repo, "set_pdf_path", None)
+        save_forensics = getattr(self.repo, "save_pdf_forensics", None)
+        safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", Path(filename).name).strip("._") or "submission.pdf"
+        storage_path = f"{student.id}/{submission_id}/{uuid4().hex[:8]}/{safe_name}"
+
+        async def _submit_ocr():
+            try:
+                return await self.ocr_client.submit_pdf(
+                    file_bytes=file_bytes,
+                    filename=filename,
+                    submission_id=str(submission_id),
+                    run_async=True,
+                )
+            except OCRInvalidFileError as e:
+                raise SubmissionValidationError("ocr_file_rejected", str(e)) from e
+            except OCRError as e:
+                logger.error("OCR service failed to accept submission: %s", type(e).__name__)
+                raise
+
+        async def _upload_storage() -> bool:
+            if upload_pdf is None or set_pdf_path is None:
+                return False
+            try:
+                await asyncio.to_thread(upload_pdf, storage_path, file_bytes, access_token=access_token)
+                return True
+            except SubmissionIntegrationNotConfiguredError:
+                return False
+            except Exception as e:
+                logger.warning("Failed to upload submission PDF to Supabase Storage: %s", e)
+                return False
+
+        async def _compute_forensics() -> Optional[dict]:
+            if save_forensics is None:
+                return None
+            try:
+                return await asyncio.to_thread(analyze_pdf_forensics, file_bytes)
+            except Exception as e:
+                logger.debug("Skipping pdf_forensics analysis: %s", e)
+                return None
+
+        # 2. Submit to OCR, upload original PDF to Supabase Storage, and compute forensics in parallel
+        job_resp, storage_uploaded, forensics = await asyncio.gather(
+            _submit_ocr(),
+            _upload_storage(),
+            _compute_forensics(),
+        )
+        ocr_job_id = job_resp.job_id
+        initial_status = "ocr_queued"
 
         # 3. Store submission record in repository
         record = await asyncio.to_thread(
@@ -389,29 +417,19 @@ class SubmissionService:
             access_token=access_token,
         )
 
-        # 3b. Persist original PDF in Supabase Storage (`student-submissions` bucket)
-        upload_pdf = getattr(self.repo, "upload_pdf", None)
-        set_pdf_path = getattr(self.repo, "set_pdf_path", None)
-        if upload_pdf is not None and set_pdf_path is not None:
-            safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", Path(filename).name).strip("._") or "submission.pdf"
-            storage_path = f"{student.id}/{record.id}/{uuid4().hex[:8]}/{safe_name}"
-            try:
-                await asyncio.to_thread(upload_pdf, storage_path, file_bytes, access_token=access_token)
-                await asyncio.to_thread(set_pdf_path, record.id, storage_path, access_token=access_token)
+        # 3b. Persist pdf_path + pdf_forensics metadata concurrently
+        post_tasks = []
+        if storage_uploaded and set_pdf_path is not None:
+            post_tasks.append(asyncio.to_thread(set_pdf_path, record.id, storage_path, access_token=access_token))
+        if forensics is not None and save_forensics is not None:
+            post_tasks.append(asyncio.to_thread(save_forensics, record.id, forensics, access_token=access_token))
+        if post_tasks:
+            results = await asyncio.gather(*post_tasks, return_exceptions=True)
+            for res in results:
+                if isinstance(res, Exception):
+                    logger.warning("Post-create submission metadata task failed: %s", res)
+            if storage_uploaded:
                 record = record.model_copy(update={"pdf_path": storage_path, "filename": safe_name})
-            except SubmissionIntegrationNotConfiguredError:
-                pass
-            except Exception as e:
-                logger.warning("Failed to upload submission PDF to Supabase Storage: %s", e)
-
-        # 3c. Run lightweight PDF origin forensics once at upload time (zero later Storage egress)
-        save_forensics = getattr(self.repo, "save_pdf_forensics", None)
-        if save_forensics is not None:
-            try:
-                forensics = await asyncio.to_thread(analyze_pdf_forensics, file_bytes)
-                await asyncio.to_thread(save_forensics, record.id, forensics, access_token=access_token)
-            except Exception as e:
-                logger.debug("Skipping pdf_forensics persistence: %s", e)
 
         # 4. The replaced upload's OCR job is no longer needed; stop it so it does not keep
         #    using CPU. Best-effort: the new submission is already saved either way.

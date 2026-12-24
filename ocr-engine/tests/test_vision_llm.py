@@ -406,3 +406,34 @@ def test_openai_vision_client_and_groq_openrouter_gemini_failover(monkeypatch):
     mgr2._init_vision()
     analysis2 = mgr2.vision_client.analyze_page(_page())
     assert analysis2.model_version.startswith("gemini-vision:")
+
+    # Truncated reply (finish_reason="length") must fail over instead of returning partial blocks
+    def fake_post_truncated(url, headers, json, timeout):
+        if "groq" in url:
+            return _Resp(
+                payload={
+                    "choices": [
+                        {
+                            "finish_reason": "length",
+                            "message": {"content": globals()["json"].dumps({"blocks": MIXED_PAGE["blocks"][:1]})},
+                        }
+                    ]
+                }
+            )
+        if "openrouter" in url:
+            return _Resp(status_code=429, text="rate limit")
+        return _Resp(payload=_gemini_body(MIXED_PAGE))
+
+    monkeypatch.setattr(httpx, "post", fake_post_truncated)
+    mgr3 = ModelManager(
+        RecognitionConfig(
+            backend="ocrspace",
+            vision_groq_api_key="gq-k",
+            vision_openrouter_api_key="or-k",
+            vision_api_key="gm-k",
+        )
+    )
+    mgr3._init_vision()
+    analysis3 = mgr3.vision_client.analyze_page(_page())
+    assert len(analysis3.blocks) == 6
+    assert analysis3.model_version.startswith("gemini-vision:")
