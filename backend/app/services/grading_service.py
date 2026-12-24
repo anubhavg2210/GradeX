@@ -58,6 +58,7 @@ from app.services.submission_service import (
     SubmissionNotFoundError,
     SubmissionRepository,
     SubmissionValidationError,
+    apply_ocr_corrections,
 )
 
 logger = logging.getLogger(__name__)
@@ -110,6 +111,14 @@ class GradingService:
         if not questions:
             raise SubmissionValidationError("no_questions", "This assignment has no questions to check answers against.")
         if not submission.ocr_job_id:
+            mcq_response = await self._try_grade_online_mcq(
+                submission=submission,
+                assignment=assignment,
+                questions=questions,
+                access_token=access_token,
+            )
+            if mcq_response is not None:
+                return mcq_response
             raise SubmissionValidationError("no_ocr_job", "No OCR processing job is associated with this submission.")
 
         ocr = await self.ocr_client.get_job_result(submission.ocr_job_id)
@@ -117,6 +126,10 @@ class GradingService:
             raise GradingNotReadyError(
                 "ocr_not_ready", "OCR is still processing this submission. Check answers once it has finished."
             )
+        get_corr = getattr(self.submissions, "get_ocr_corrections", None)
+        if get_corr is not None:
+            raw_corr = await asyncio.to_thread(get_corr, submission.id, access_token=access_token)
+            ocr = apply_ocr_corrections(ocr, raw_corr)
         student_text, ocr_confidence = _transcript(ocr)
         if not student_text.strip():
             # Nothing was read (e.g. the OCR provider rejected its key, or a blank scan). Grading empty text
@@ -141,6 +154,10 @@ class GradingService:
             "course_id": str(assignment.course_id) if assignment.course_id else None,
             "student_text": student_text,
             "ocr_confidence": ocr_confidence,
+            "syllabus_text": assignment.content.syllabus_text,
+            "rulebook_text": assignment.content.rulebook_text,
+            "question_mode": assignment.content.question_mode,
+            "programming_language": assignment.content.programming_language,
             "questions": [
                 _question_payload(q, n, corrections.get(n, []), material.get(n), images.get(n))
                 for n, q in enumerate(questions, start=1)
@@ -199,7 +216,12 @@ class GradingService:
             )
             scoring = {"full_marks_at": threshold, "raw_total": round(raw_total, 2)}
         # After the scoring policy, so the bonus suggestion sees the marks the teacher will see.
-        await self._attach_alternative_methods(suggestions, by_id)
+        await self._attach_alternative_methods(
+            suggestions,
+            by_id,
+            assignment_questions=questions,
+            allow_out_of_notes=assignment.content.allow_out_of_notes,
+        )
 
         response = GradingSuggestionResponse(
             submission_id=submission.id,
@@ -216,6 +238,107 @@ class GradingService:
             saved=False,
             rag=result.get("rag"),
             scoring=scoring,
+        )
+        response.saved = await asyncio.to_thread(self._save, response, access_token)
+        return response
+
+    async def _try_grade_online_mcq(
+        self,
+        *,
+        submission: Any,
+        assignment: Any,
+        questions: list[Any],
+        access_token: str,
+    ) -> Optional[GradingSuggestionResponse]:
+        """Deterministically evaluate stored online MCQ answers when no OCR job exists."""
+        from uuid import NAMESPACE_URL, uuid5
+
+        if not questions or not all(getattr(q, "type", None) == "mcq" for q in questions):
+            return None
+        get_answers = getattr(self.submissions, "get_student_answers", None)
+        if get_answers is None:
+            return None
+        student_answers = await asyncio.to_thread(get_answers, submission.id, access_token=access_token)
+        if not student_answers:
+            return None
+
+        get_q_fn = getattr(self.assignment_service._repository, "get_questions", None)
+        q_records = (
+            await asyncio.to_thread(get_q_fn, assignment.id, access_token=access_token)
+            if get_q_fn is not None
+            else []
+        )
+        q_id_by_pos = {qr.position: qr.id for qr in q_records}
+        ans_by_qid = {a.question_id: a.selected_option_id for a in student_answers}
+
+        suggestions: list[QuestionGradeSuggestion] = []
+        total_awarded = 0.0
+        total_max = 0.0
+        correct_count = 0
+        for n, q in enumerate(questions, start=1):
+            qid = q_id_by_pos.get(n) or uuid5(NAMESPACE_URL, f"{assignment.id}:{n}")
+            selected_id = ans_by_qid.get(qid)
+            options = list(getattr(q, "options", []) or [])
+            selected_opt = next((o for o in options if o.id == selected_id), None)
+            correct_id = getattr(q, "correct_option_id", None)
+            correct_opt = next((o for o in options if o.id == correct_id), None)
+
+            max_m = float(q.marks)
+            is_correct = bool(selected_id and correct_id and selected_id == correct_id)
+            awarded = max_m if is_correct else 0.0
+            total_awarded += awarded
+            total_max += max_m
+            if is_correct:
+                correct_count += 1
+
+            selected_label = f"{selected_id}) {selected_opt.text}" if selected_opt else (selected_id or "none")
+            correct_label = f"{correct_id}) {correct_opt.text}" if correct_opt else (correct_id or "unknown")
+            explanation = (
+                f"Selected correct option {selected_label}."
+                if is_correct
+                else f"Selected option {selected_label}; expected {correct_label}."
+            )
+            suggestions.append(
+                QuestionGradeSuggestion(
+                    number=n,
+                    question_text=q.text,
+                    question_type=q.type,
+                    max_marks=max_m,
+                    awarded_marks=awarded,
+                    explanation=explanation,
+                    strengths=[f"Correct answer ({correct_label})"] if is_correct else [],
+                    areas_for_improvement=[] if is_correct else [f"Review answer ({correct_label})"],
+                    matched_concepts=[correct_label] if is_correct else [],
+                    missing_concepts=[] if is_correct else [correct_label],
+                    confidence=1.0,
+                    review_required=False,
+                    review_reasons=[],
+                    evidence_status="not_requested",
+                    evidence_unavailable_reason=None,
+                    evidence=[],
+                    teacher_corrections_used=0,
+                )
+            )
+
+        percentage = round((total_awarded / total_max) * 100.0, 2) if total_max else 0.0
+        response = GradingSuggestionResponse(
+            submission_id=submission.id,
+            assignment_id=assignment.id,
+            total_awarded_marks=round(total_awarded, 2),
+            total_max_marks=round(total_max, 2),
+            percentage=percentage,
+            overall_feedback=(
+                f"Online MCQ check completed: {correct_count}/{len(questions)} correct "
+                f"({round(total_awarded, 2):g}/{round(total_max, 2):g})."
+            ),
+            review_required=False,
+            review_reasons=[],
+            questions=suggestions,
+            ocr_confidence=1.0,
+            graded_at=datetime.now(UTC),
+            saved=False,
+            rag=None,
+            scoring=None,
         )
         response.saved = await asyncio.to_thread(self._save, response, access_token)
         return response
@@ -258,6 +381,7 @@ class GradingService:
         corrections: list[GradingCorrectionIn],
         *,
         access_token: str,
+        recheck_unapproved: bool = False,
     ) -> list[GradingCorrection]:
         """Record where the AI graded this submission wrong (replaces earlier corrections for it).
 
@@ -321,7 +445,47 @@ class GradingService:
                 raise GradingRepositoryError("Corrections could not be saved (check grading_results RLS)")
             return stored
 
-        return await asyncio.to_thread(_write)
+        saved = await asyncio.to_thread(_write)
+        if recheck_unapproved and saved:
+            await self._recheck_unapproved_siblings(
+                teacher,
+                assignment_id=submission.assignment_id,
+                exclude_submission_id=submission_id,
+                access_token=access_token,
+            )
+        return saved
+
+    async def _recheck_unapproved_siblings(
+        self,
+        teacher: CurrentUser,
+        *,
+        assignment_id: UUID,
+        exclude_submission_id: UUID,
+        access_token: str,
+    ) -> int:
+        """Best-effort re-check of other pending_review submissions on the same assignment."""
+        list_by_assignment = getattr(self.grading_repo, "list_by_assignment", None)
+        if list_by_assignment is None:
+            return 0
+        try:
+            siblings = await asyncio.to_thread(list_by_assignment, assignment_id, access_token=access_token)
+        except Exception as exc:
+            logger.warning("Could not list sibling grading results for recheck: %s", type(exc).__name__)
+            return 0
+        targets = [
+            r.submission_id
+            for r in siblings
+            if r.submission_id != exclude_submission_id
+            and getattr(r.status, "value", r.status) == GradingStatus.PENDING_REVIEW.value
+        ]
+        rechecked = 0
+        for sid in targets:
+            try:
+                await self.grade_submission(teacher, sid, access_token=access_token)
+                rechecked += 1
+            except Exception as exc:
+                logger.warning("Sibling recheck skipped for submission %s: %s", sid, type(exc).__name__)
+        return rechecked
 
     async def publish_grade(
         self,
@@ -372,7 +536,11 @@ class GradingService:
                 "This late submission was rejected, so no grade can be published. Change the decision on the "
                 "Late submissions page to grade it.",
             )
-        bonus_list = _validated_bonuses(bonuses or [], list(assignment.content.questions))
+        bonus_list = _validated_bonuses(
+            bonuses or [],
+            list(assignment.content.questions),
+            allow_out_of_notes=assignment.content.allow_out_of_notes,
+        )
         bonus_total = round(sum(b.marks for b in bonus_list), 2)
         raw_score = round(final_score + bonus_total, 2)
         penalty = submission.late_penalty_percent if submission.late_status == "accepted" else None
@@ -525,12 +693,18 @@ class GradingService:
     # ------------------------------------------------------------------ helpers
 
     async def _attach_alternative_methods(
-        self, suggestions: list[QuestionGradeSuggestion], graded_by_id: dict[str, dict]
+        self,
+        suggestions: list[QuestionGradeSuggestion],
+        graded_by_id: dict[str, dict],
+        *,
+        assignment_questions: list[Any] = (),
+        allow_out_of_notes: bool = True,
     ) -> None:
         """Mark questions answered with a method the course did not teach (from the AI's method check).
 
-        Valid alternatives get web sources (TinyFish, searched in parallel, question text + method name
-        only) and a suggested bonus when the answer scored highly. Never changes the marks themselves.
+        When ``allow_out_of_notes`` is True, valid alternatives get web sources (TinyFish, searched in
+        parallel, question text + method name only) and a suggested bonus capped by the question's
+        teacher-configured ``extra_marks_policy`` / ``extra_marks_cap``.
         """
         pending: list[tuple[QuestionGradeSuggestion, AlternativeMethod]] = []
         for q in suggestions:
@@ -540,16 +714,29 @@ class GradingService:
                 continue
             if approach == "unclear" and not str(method.get("method_name") or "").strip():
                 continue  # "not enough working to tell" with nothing to show the teacher
+            assign_q = (
+                assignment_questions[q.number - 1]
+                if 0 < q.number <= len(assignment_questions)
+                else None
+            )
+            cap = (
+                _question_bonus_cap(assign_q, allow_out_of_notes=allow_out_of_notes)
+                if assign_q is not None
+                else (_max_bonus(q.max_marks) if allow_out_of_notes else 0.0)
+            )
             alt = AlternativeMethod(
                 approach=approach,
                 method_name=str(method.get("method_name") or "")[:200],
                 taught_method=str(method.get("taught_method") or "")[:200],
                 explanation=str(method.get("explanation") or "")[:2000],
-                max_bonus=_max_bonus(q.max_marks),
+                max_bonus=cap,
             )
             if approach == "alternative_valid":
-                alt.suggested_bonus = _suggested_bonus(q.awarded_marks, q.max_marks)
-                if alt.method_name.strip():
+                if cap > 0:
+                    alt.suggested_bonus = min(cap, _suggested_bonus(q.awarded_marks, q.max_marks))
+                else:
+                    alt.suggested_bonus = 0.0
+                if allow_out_of_notes and alt.method_name.strip():
                     pending.append((q, alt))
             q.alternative_method = alt
 
@@ -676,6 +863,17 @@ def _max_bonus(question_marks: float) -> float:
     return round(question_marks * settings.METHOD_BONUS_MAX_SHARE, 2)
 
 
+def _question_bonus_cap(question: Any, *, allow_out_of_notes: bool = True) -> float:
+    """Teacher-configured bonus cap on a question (0 when web out-of-notes is off or policy is 'none')."""
+    if not allow_out_of_notes:
+        return 0.0
+    policy = getattr(question, "extra_marks_policy", "none")
+    if policy != "bonus":
+        return 0.0
+    cap = float(getattr(question, "extra_marks_cap", 0) or 0)
+    return round(cap, 2) if cap > 0 else _max_bonus(float(question.marks))
+
+
 def _suggested_bonus(awarded: float, question_marks: float) -> float:
     """Suggested reward for a high-scoring answer by a valid untaught method: a share of the question's
     marks rounded to the nearest half mark (at least half a mark), never above the per-question cap."""
@@ -742,7 +940,12 @@ _BONUS_TOTAL_KEY = "bonus_marks"
 _BONUSES_KEY = "question_bonuses"
 
 
-def _validated_bonuses(bonuses: list[QuestionBonusIn], questions: list[Any]) -> list[QuestionBonusIn]:
+def _validated_bonuses(
+    bonuses: list[QuestionBonusIn],
+    questions: list[Any],
+    *,
+    allow_out_of_notes: bool = True,
+) -> list[QuestionBonusIn]:
     """One bonus per existing question, each within the per-question cap; sorted by question number."""
     if len({b.question_number for b in bonuses}) != len(bonuses):
         raise SubmissionValidationError("duplicate_bonus", "Each question can have only one bonus.")
@@ -752,7 +955,7 @@ def _validated_bonuses(bonuses: list[QuestionBonusIn], questions: list[Any]) -> 
             raise SubmissionValidationError(
                 "invalid_question", f"Question {b.question_number} does not exist in this assignment."
             )
-        cap = _max_bonus(float(questions[b.question_number - 1].marks))
+        cap = _question_bonus_cap(questions[b.question_number - 1], allow_out_of_notes=allow_out_of_notes)
         if b.marks > cap + 1e-9:
             raise SubmissionValidationError(
                 "bonus_out_of_range",

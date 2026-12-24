@@ -1,7 +1,7 @@
 """Response schemas for teacher-facing submission integrity analysis."""
 
 from datetime import datetime
-from typing import Literal
+from typing import Any, Literal, Optional
 from uuid import UUID
 
 from pydantic import BaseModel, Field
@@ -113,6 +113,40 @@ class SimilarSubmission(BaseModel):
     submitted_at: datetime | None = None
 
 
+class AIWritingAnalysis(BaseModel):
+    """Teacher-only basic LLM-copy / writing style heuristic (only when >= 60 words)."""
+
+    status: Literal["unavailable", "too_short", "no_strong_signals", "possible_ai_assisted"] = "unavailable"
+    word_count: int = 0
+    signals: list[str] = Field(default_factory=list)
+    summary: str = "AI-writing heuristic has not run."
+    limitations: str = "Writing style signals are unvalidated heuristics, not proof of AI use or misconduct."
+
+
+class PDFOriginAnalysis(BaseModel):
+    """Teacher-only PDF & embedded image origin / AI metadata forensics."""
+
+    status: Literal["unavailable", "no_ai_markers", "digital_text_pdf", "possible_ai_generated"] = "unavailable"
+    summary: str = "PDF origin inspection was not recorded for this submission."
+    signals: list[str] = Field(default_factory=list)
+    metadata: dict[str, Any] = Field(default_factory=dict)
+    limitations: str = "Metadata inspection is an unvalidated signal and can be stripped or triggered by benign tools."
+
+
+class IntegrityDismissalRequest(BaseModel):
+    signal_key: Literal["similarity", "handwriting", "ai_writing", "ai_origin"]
+    dismissed: bool = True
+    note: Optional[str] = Field(default=None, max_length=1000)
+
+
+class IntegrityDismissalRecord(BaseModel):
+    signal_key: str
+    dismissed: bool = True
+    note: Optional[str] = None
+    teacher_id: Optional[str] = None
+    updated_at: Optional[str] = None
+
+
 class IntegrityReport(BaseModel):
     submission_id: UUID
     review_status: Literal["processing", "needs_teacher_review", "no_matches"]
@@ -130,6 +164,9 @@ class IntegrityReport(BaseModel):
     exact_matching: Literal["normalized_token_sequence"] = "normalized_token_sequence"
     semantic_similarity: Literal["unavailable"] = "unavailable"
     handwriting_analysis: HandwritingAnalysisStatus = Field(default_factory=HandwritingAnalysisStatus)
+    ai_writing_analysis: AIWritingAnalysis = Field(default_factory=AIWritingAnalysis)
+    pdf_origin_analysis: PDFOriginAnalysis = Field(default_factory=PDFOriginAnalysis)
+    dismissals: dict[str, IntegrityDismissalRecord] = Field(default_factory=dict)
     ocr_quality: OCRQualitySummary
     evidence: list[IntegrityEvidence] = Field(default_factory=list)
     notes: list[str] = Field(default_factory=list)

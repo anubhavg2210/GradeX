@@ -24,6 +24,24 @@ api.interceptors.request.use((config) => {
   return config;
 });
 
+api.interceptors.response.use(
+  (response) => response,
+  (error) => {
+    if (axios.isAxiosError(error) && error.response?.status === 401) {
+      const hadToken = Boolean(sessionStorage.getItem("tg_access_token"));
+      const url = String(error.config?.url || "");
+      if (hadToken && !url.includes("/auth/")) {
+        sessionStorage.removeItem("tg_access_token");
+        sessionStorage.removeItem("tg_claimed_checks");
+        if (typeof window !== "undefined" && !window.location.pathname.startsWith("/auth")) {
+          window.location.assign("/auth");
+        }
+      }
+    }
+    return Promise.reject(error);
+  }
+);
+
 // --------------------------------------------------------------------------
 // Backend Response DTOs
 // --------------------------------------------------------------------------
@@ -56,6 +74,8 @@ export interface BackendQuestion {
   correct_option_id?: string;
   expected_answer?: string | null;
   instructions?: string | null;
+  extra_marks_policy?: "none" | "bonus";
+  extra_marks_cap?: number;
 }
 
 export interface BackendAssignment {
@@ -68,6 +88,11 @@ export interface BackendAssignment {
   total_marks: number | string;
   status?: "draft" | "published";
   questions?: BackendQuestion[];
+  syllabus_text?: string | null;
+  rulebook_text?: string | null;
+  question_mode?: "standard" | "programming";
+  programming_language?: string | null;
+  allow_out_of_notes?: boolean;
 }
 
 export interface BackendSubmissionStatus {
@@ -99,6 +124,7 @@ export interface BackendOCRTextBlock {
   confidence: number | null;
   bounding_box: { x1: number; y1: number; x2: number; y2: number };
   warnings: string[];
+  metadata?: Record<string, unknown>;
 }
 
 export interface BackendOCRPage {
@@ -388,6 +414,30 @@ export interface BackendIntegrityReport {
   };
   evidence: BackendIntegrityEvidence[];
   notes: string[];
+  ai_writing_analysis?: {
+    status: "unavailable" | "too_short" | "no_strong_signals" | "possible_ai_assisted";
+    word_count: number;
+    signals: string[];
+    summary: string;
+    limitations: string;
+  } | null;
+  pdf_origin_analysis?: {
+    status: "unavailable" | "no_ai_markers" | "digital_text_pdf" | "possible_ai_generated";
+    summary: string;
+    signals: string[];
+    metadata: Record<string, string | number | null>;
+    limitations: string;
+  } | null;
+  dismissals?: Record<
+    string,
+    {
+      signal_key: string;
+      dismissed: boolean;
+      note?: string | null;
+      teacher_id?: string | null;
+      updated_at?: string | null;
+    }
+  >;
 }
 
 export interface EnrolledStudentResponse {
@@ -419,6 +469,7 @@ export function adaptAssignment(b: BackendAssignment, defaultCourseId: string = 
   const questions: Question[] = (b.questions || []).map((q, idx) => {
     const isMcq = q.type === "mcq";
     const options = isMcq && q.options ? q.options.map((opt) => opt.text) : undefined;
+    const optionIds = isMcq && q.options ? q.options.map((opt) => opt.id) : undefined;
     let correctOption: number | undefined;
     if (isMcq && q.options && q.correct_option_id) {
       const foundIdx = q.options.findIndex((opt) => opt.id === q.correct_option_id);
@@ -431,8 +482,11 @@ export function adaptAssignment(b: BackendAssignment, defaultCourseId: string = 
       marks: Number(q.marks),
       expectedAnswer: q.expected_answer || "",
       options,
+      optionIds,
       correctOption,
       instructions: q.instructions || undefined,
+      extraMarksPolicy: q.extra_marks_policy ?? "none",
+      extraMarksCap: q.extra_marks_cap !== undefined ? Number(q.extra_marks_cap) : 0,
     };
   });
 
@@ -453,6 +507,11 @@ export function adaptAssignment(b: BackendAssignment, defaultCourseId: string = 
     submissionType,
     questions,
     rubricId: "rubric-ds-code",
+    syllabusText: b.syllabus_text ?? null,
+    rulebookText: b.rulebook_text ?? null,
+    questionMode: b.question_mode ?? "standard",
+    programmingLanguage: b.programming_language ?? null,
+    allowOutOfNotes: Boolean(b.allow_out_of_notes),
   };
 }
 
@@ -463,6 +522,11 @@ export function toBackendAssignmentCreate(a: {
   dueAt: string;
   totalMarks: number;
   questions: Question[];
+  syllabusText?: string | null;
+  rulebookText?: string | null;
+  questionMode?: "standard" | "programming";
+  programmingLanguage?: string | null;
+  allowOutOfNotes?: boolean;
 }) {
   const backendQuestions = a.questions.map((q) => {
     if (q.type === "MCQ") {
@@ -487,6 +551,8 @@ export function toBackendAssignmentCreate(a: {
         // Kept on edit (it used to be reset to null, wiping instructions the AI generator wrote).
         instructions: q.instructions?.trim() || null,
         expected_answer: q.expectedAnswer ? q.expectedAnswer.trim() : null,
+        extra_marks_policy: q.extraMarksPolicy ?? "none",
+        extra_marks_cap: Number(q.extraMarksCap ?? 0) || 0,
       };
     }
   });
@@ -503,6 +569,11 @@ export function toBackendAssignmentCreate(a: {
     due_at: validDueAt,
     total_marks: Number(a.totalMarks) || 1,
     questions: backendQuestions,
+    syllabus_text: a.syllabusText?.trim() || null,
+    rulebook_text: a.rulebookText?.trim() || null,
+    question_mode: a.questionMode ?? "standard",
+    programming_language: a.questionMode === "programming" ? (a.programmingLanguage?.trim() || null) : null,
+    allow_out_of_notes: Boolean(a.allowOutOfNotes),
   };
 }
 
@@ -592,6 +663,11 @@ export const courseService = {
     return adaptCourse(response.data);
   },
 
+  async updateCourse(id: string, payload: { name?: string; description?: string }): Promise<Course> {
+    const response = await api.patch<BackendCourse>(`/courses/${id}`, payload);
+    return adaptCourse(response.data);
+  },
+
   async getStudents(courseId: string): Promise<EnrolledStudentResponse[]> {
     const response = await api.get<EnrolledStudentResponse[]>(`/courses/${courseId}/students`);
     return response.data || [];
@@ -605,6 +681,40 @@ export const courseService = {
   async enrollStudentByEmail(courseId: string, email: string) {
     const response = await api.post(`/courses/${courseId}/enrollments/by-email`, { email: email.trim() });
     return response.data;
+  },
+
+  async listMaterials(courseId: string): Promise<{
+    course_id: string;
+    materials: Array<{
+      material_id: string;
+      filename: string;
+      pages?: number;
+      chunks?: number;
+      indexed_at?: string;
+    }>;
+  }> {
+    const response = await api.get(`/courses/${courseId}/materials`);
+    return response.data;
+  },
+
+  async uploadMaterial(courseId: string, file: File): Promise<{
+    course_id: string;
+    material_id: string;
+    filename: string;
+    chunks_indexed?: number;
+    duplicate?: boolean;
+  }> {
+    const formData = new FormData();
+    formData.append("file", file, file.name);
+    const response = await api.post(`/courses/${courseId}/materials`, formData, {
+      headers: { "Content-Type": "multipart/form-data" },
+      timeout: 180_000,
+    });
+    return response.data;
+  },
+
+  async deleteMaterial(courseId: string, materialId: string): Promise<void> {
+    await api.delete(`/courses/${courseId}/materials/${materialId}`);
   },
 
   async removeStudent(courseId: string, studentId: string): Promise<void> {
@@ -666,6 +776,53 @@ export interface GeneratedAssignmentDraft {
 // Generation makes several sequential LLM calls; allow well beyond the default 20s timeout.
 const AI_GENERATION_TIMEOUT_MS = 240_000;
 
+export interface QuestionPaperOCRPage {
+  page_number: number;
+  full_text: string;
+  warnings: string[];
+  blocks: Array<{
+    block_id: string;
+    type: string;
+    text: string;
+    confidence: number | null;
+    uncertain?: boolean;
+  }>;
+}
+
+export interface QuestionPaperOCRResponse {
+  filename: string;
+  raw_text: string;
+  pages: QuestionPaperOCRPage[];
+  warnings: string[];
+}
+
+export interface QuestionPaperParseRequest {
+  paperText: string;
+  totalMarks?: number;
+  title?: string;
+  courseMaterial?: string;
+  syllabus?: string;
+  teacherInstructions?: string;
+}
+
+function mapGeneratedDraft(data: BackendGeneratedDraft): GeneratedAssignmentDraft {
+  return {
+    title: data.title,
+    instructions: data.instructions ?? "",
+    groundedInCourseMaterials: data.grounded_in_course_materials,
+    questions: data.questions.map((q) => ({
+      id: crypto.randomUUID(),
+      prompt: q.text,
+      type: q.type === "mcq" ? "MCQ" : "Subjective",
+      marks: q.marks,
+      expectedAnswer: q.expected_answer,
+      ...(q.type === "mcq" && q.options
+        ? { options: q.options, correctOption: q.correct_option_index ?? 0 }
+        : {}),
+    })),
+  };
+}
+
 export const aiAssignmentService = {
   /** Upload a course-material file (PDF/DOCX/PPTX/TXT) and get its text back. Nothing is stored. */
   async extractCourseMaterial(file: File): Promise<ExtractedCourseMaterial> {
@@ -693,21 +850,33 @@ export const aiAssignmentService = {
       },
       { timeout: AI_GENERATION_TIMEOUT_MS }
     );
-    return {
-      title: response.data.title,
-      instructions: response.data.instructions ?? "",
-      groundedInCourseMaterials: response.data.grounded_in_course_materials,
-      questions: response.data.questions.map((q) => ({
-        id: crypto.randomUUID(),
-        prompt: q.text,
-        type: q.type === "mcq" ? "MCQ" : "Subjective",
-        marks: q.marks,
-        expectedAnswer: q.expected_answer,
-        ...(q.type === "mcq" && q.options
-          ? { options: q.options, correctOption: q.correct_option_index ?? 0 }
-          : {}),
-      })),
-    };
+    return mapGeneratedDraft(response.data);
+  },
+
+  async ocrQuestionPaper(file: File): Promise<QuestionPaperOCRResponse> {
+    const formData = new FormData();
+    formData.append("file", file, file.name);
+    const response = await api.post<QuestionPaperOCRResponse>("/assignments/question-paper/ocr", formData, {
+      headers: { "Content-Type": "multipart/form-data" },
+      timeout: 120_000,
+    });
+    return response.data;
+  },
+
+  async parseQuestionPaper(request: QuestionPaperParseRequest): Promise<GeneratedAssignmentDraft> {
+    const response = await api.post<BackendGeneratedDraft>(
+      "/assignments/question-paper/parse",
+      {
+        paper_text: request.paperText,
+        total_marks: request.totalMarks,
+        title: request.title?.trim() || undefined,
+        course_material: request.courseMaterial?.trim() || undefined,
+        syllabus: request.syllabus?.trim() || undefined,
+        teacher_instructions: request.teacherInstructions?.trim() || undefined,
+      },
+      { timeout: AI_GENERATION_TIMEOUT_MS }
+    );
+    return mapGeneratedDraft(response.data);
   },
 };
 
@@ -729,6 +898,11 @@ export const assignmentService = {
     dueAt: string;
     totalMarks: number;
     questions: Question[];
+    syllabusText?: string | null;
+    rulebookText?: string | null;
+    questionMode?: "standard" | "programming";
+    programmingLanguage?: string | null;
+    allowOutOfNotes?: boolean;
   }): Promise<Assignment> {
     const payload = toBackendAssignmentCreate(assignment);
     const response = await api.post<BackendAssignment>("/assignments", payload);
@@ -748,6 +922,11 @@ export const assignmentService = {
       dueAt?: string;
       totalMarks: number;
       questions: Question[];
+      syllabusText?: string | null;
+      rulebookText?: string | null;
+      questionMode?: "standard" | "programming";
+      programmingLanguage?: string | null;
+      allowOutOfNotes?: boolean;
     }
   ): Promise<Assignment> {
     const full = toBackendAssignmentCreate({ ...assignment, dueAt: assignment.dueAt ?? "" });
@@ -756,6 +935,11 @@ export const assignmentService = {
       instructions: full.instructions,
       total_marks: full.total_marks,
       questions: full.questions,
+      syllabus_text: full.syllabus_text,
+      rulebook_text: full.rulebook_text,
+      question_mode: full.question_mode,
+      programming_language: full.programming_language,
+      allow_out_of_notes: full.allow_out_of_notes,
     };
     if (assignment.dueAt) payload.due_at = full.due_at;
     const response = await api.patch<BackendAssignment>(`/assignments/${id}`, payload);
@@ -815,8 +999,26 @@ export const submissionService = {
     return adaptSubmissionStatus(response.data, file.name);
   },
 
+  async submitMcq(
+    assignmentId: string,
+    answers: Array<{ question_position: number; selected_option_id: string }>
+  ): Promise<Submission> {
+    const response = await api.post<BackendSubmissionStatus>(
+      `/assignments/${assignmentId}/submissions/mcq`,
+      { answers }
+    );
+    return adaptSubmissionStatus(response.data);
+  },
+
   async getStatus(submissionId: string): Promise<BackendSubmissionStatus> {
     const response = await api.get<BackendSubmissionStatus>(`/submissions/${submissionId}/status`);
+    return response.data;
+  },
+
+  async getPdfUrl(submissionId: string): Promise<{ submission_id: string; filename: string; url: string; expires_in: number }> {
+    const response = await api.get<{ submission_id: string; filename: string; url: string; expires_in: number }>(
+      `/submissions/${submissionId}/pdf`
+    );
     return response.data;
   },
 
@@ -831,6 +1033,29 @@ export const submissionService = {
 
   async getIntegrity(submissionId: string): Promise<BackendIntegrityReport> {
     const response = await api.get<BackendIntegrityReport>(`/submissions/${submissionId}/integrity`);
+    return response.data;
+  },
+
+  async dismissIntegritySignal(
+    submissionId: string,
+    payload: {
+      signal_key: "similarity" | "handwriting" | "ai_writing" | "ai_origin";
+      dismissed: boolean;
+      note?: string | null;
+    }
+  ): Promise<
+    Record<
+      string,
+      {
+        signal_key: string;
+        dismissed: boolean;
+        note?: string | null;
+        teacher_id?: string | null;
+        updated_at?: string | null;
+      }
+    >
+  > {
+    const response = await api.put(`/submissions/${submissionId}/integrity/dismiss`, payload);
     return response.data;
   },
 
@@ -856,10 +1081,24 @@ export const submissionService = {
   /** Teacher: replace this submission's corrections of the AI check (empty list removes them). */
   async saveCorrections(
     submissionId: string,
-    corrections: { question_number: number; teacher_marks: number; note: string }[]
+    corrections: { question_number: number; teacher_marks: number; note: string }[],
+    recheckUnapproved = false
   ): Promise<BackendGradingCorrection[]> {
     const response = await api.put<BackendGradingCorrection[]>(`/submissions/${submissionId}/grading/corrections`, {
       corrections,
+      recheck_unapproved: recheckUnapproved,
+    });
+    return response.data;
+  },
+
+  /** Teacher: save manual OCR text corrections on blocks or page text for a submission. */
+  async saveOcrCorrections(
+    submissionId: string,
+    payload: { block_corrections?: Record<string, string>; page_texts?: Record<string, string> }
+  ): Promise<BackendOCRDocumentResult> {
+    const response = await api.put<BackendOCRDocumentResult>(`/submissions/${submissionId}/ocr-corrections`, {
+      block_corrections: payload.block_corrections ?? {},
+      page_texts: payload.page_texts ?? {},
     });
     return response.data;
   },

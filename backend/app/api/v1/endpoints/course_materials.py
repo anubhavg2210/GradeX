@@ -74,7 +74,7 @@ async def _require_owned_course(courses: CourseService, teacher: CurrentUser, co
 def _handle(exc: Exception) -> NoReturn:
     if isinstance(exc, MaterialExtractionError):
         code = {
-            "file_too_large": status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            "file_too_large": status.HTTP_413_CONTENT_TOO_LARGE,
             "unsupported_type": status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
         }.get(exc.code, status.HTTP_422_UNPROCESSABLE_CONTENT)
         raise api_error(code, exc.code, exc.message) from None

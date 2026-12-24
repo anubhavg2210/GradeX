@@ -1,6 +1,6 @@
-import { useState, type FormEvent } from "react";
+import { useEffect, useState, type FormEvent } from "react";
 import { Link, useNavigate } from "react-router-dom";
-import { AlertCircle, ArrowRight, GraduationCap, ShieldCheck } from "lucide-react";
+import { AlertCircle, ArrowRight, CheckCircle2, GraduationCap, ShieldCheck } from "lucide-react";
 import { signIn, signUp } from "../../services/auth";
 import { Button, Panel } from "../../components/ui";
 import { BrandWordmark } from "../../components/common/BrandWordmark";
@@ -13,14 +13,34 @@ export function AuthPage({ register = false }: { register?: boolean }) {
   const [password, setPassword] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
+
+  useEffect(() => {
+    setError("");
+    setNotice("");
+  }, [register]);
 
   const submit = async (event: FormEvent) => {
     event.preventDefault();
     setBusy(true);
     setError("");
+    setNotice("");
     try {
-      if (register) await signUp(email, password);
-      await signIn(email, password);
+      if (register) {
+        await signUp(email, password);
+        try {
+          await signIn(email, password);
+        } catch (signInErr) {
+          const msg = signInErr instanceof Error ? signInErr.message : "";
+          if (msg.toLowerCase().includes("confirm")) {
+            setNotice("Account created! Check your email for the confirmation link, then sign in.");
+            return;
+          }
+          throw signInErr;
+        }
+      } else {
+        await signIn(email, password);
+      }
       const failure = await refreshSession();
       if (failure) {
         setError(failure);
@@ -69,6 +89,25 @@ export function AuthPage({ register = false }: { register?: boolean }) {
               <input className="field-input" id="password" type="password" autoComplete={register ? "new-password" : "current-password"} placeholder="At least 6 characters" value={password} onChange={(event) => setPassword(event.target.value)} minLength={6} required />
             </div>
             {error && <div role="alert" className="form-error"><AlertCircle size={14} />{error}</div>}
+            {notice && (
+              <div
+                role="status"
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  gap: "8px",
+                  padding: "10px 12px",
+                  borderRadius: "10px",
+                  background: "#EEF7EE",
+                  color: "#173D2B",
+                  fontSize: "13px",
+                  marginBottom: "10px",
+                }}
+              >
+                <CheckCircle2 size={15} />
+                <span>{notice}</span>
+              </div>
+            )}
             <Button className="full-button auth-submit" disabled={busy}>
               {busy ? <><span className="button-spinner" />{register ? "Creating account…" : "Signing in…"}</> : <>{register ? "Create account" : "Sign in"}<ArrowRight size={14} /></>}
             </Button>

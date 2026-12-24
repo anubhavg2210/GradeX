@@ -65,3 +65,30 @@ class ExtractedCourseMaterial(BaseModel):
     characters: int
     truncated: bool = Field(description=f"True if the text was cut to {MAX_MATERIAL_CHARS:,} characters.")
     pages: int | None = Field(default=None, description="PDF pages or PPTX slides, when known.")
+
+
+class QuestionPaperOCRPage(BaseModel):
+    page_number: int = Field(ge=1)
+    full_text: str = ""
+    warnings: list[str] = Field(default_factory=list)
+    blocks: list[dict] = Field(default_factory=list)
+
+
+class QuestionPaperOCRResponse(BaseModel):
+    """Editable OCR result of a teacher-uploaded question paper before question parsing."""
+
+    filename: str
+    raw_text: str
+    pages: list[QuestionPaperOCRPage] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
+
+
+class QuestionPaperParseRequest(BaseModel):
+    """Teacher-reviewed question paper text -> structured draft questions."""
+
+    paper_text: str = Field(min_length=10, max_length=120_000)
+    total_marks: int | None = Field(default=None, ge=1, le=1000)
+    title: str | None = Field(default=None, max_length=200)
+    course_material: str | None = Field(default=None, max_length=200_000)
+    syllabus: str | None = Field(default=None, max_length=60_000)
+    teacher_instructions: str | None = Field(default=None, max_length=2000)

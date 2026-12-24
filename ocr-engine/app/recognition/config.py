@@ -119,6 +119,48 @@ class RecognitionConfig(BaseModel):
         default_factory=lambda: os.getenv("OCR_VISION_ENDPOINT", "https://generativelanguage.googleapis.com/v1beta"),
         description="Gemini API base URL",
     )
+    vision_provider_order: list[str] = Field(
+        default_factory=lambda: [
+            p.strip().lower()
+            for p in os.getenv("OCR_VISION_PROVIDER_ORDER", "groq,openrouter,gemini").split(",")
+            if p.strip()
+        ],
+        description="Order of vision providers tried per page (env OCR_VISION_PROVIDER_ORDER)",
+    )
+    vision_groq_api_key: str = Field(
+        default_factory=lambda: os.getenv("OCR_VISION_GROQ_API_KEY") or os.getenv("GROQ_API_KEY", ""),
+        description="Groq API key for fast vision OCR (env OCR_VISION_GROQ_API_KEY / GROQ_API_KEY).",
+        repr=False,
+    )
+    vision_groq_model: str = Field(
+        default_factory=lambda: os.getenv("OCR_VISION_GROQ_MODEL") or os.getenv("GROQ_VISION_MODEL", "qwen/qwen3.8-27b"),
+        description="Groq vision model (env OCR_VISION_GROQ_MODEL)",
+    )
+    vision_groq_base_url: str = Field(
+        default_factory=lambda: os.getenv("OCR_VISION_GROQ_BASE_URL") or os.getenv("GROQ_BASE_URL", "https://api.groq.com/openai/v1"),
+        description="Groq OpenAI-compatible base URL",
+    )
+    vision_openrouter_api_key: str = Field(
+        default_factory=lambda: os.getenv("OCR_VISION_OPENROUTER_API_KEY") or os.getenv("OPENROUTER_API_KEY", ""),
+        description="OpenRouter API key for fallback vision OCR (env OCR_VISION_OPENROUTER_API_KEY / OPENROUTER_API_KEY).",
+        repr=False,
+    )
+    vision_openrouter_model: str = Field(
+        default_factory=lambda: os.getenv("OCR_VISION_OPENROUTER_MODEL", "nvidia/nemotron-3.5-super-vl:free"),
+        description="Primary OpenRouter vision model (env OCR_VISION_OPENROUTER_MODEL)",
+    )
+    vision_openrouter_fallback_models: list[str] = Field(
+        default_factory=lambda: [
+            m.strip()
+            for m in os.getenv("OCR_VISION_OPENROUTER_FALLBACK_MODELS", "google/gemma-4-31b-it:free").split(",")
+            if m.strip()
+        ],
+        description="Extra OpenRouter vision models tried before Gemini",
+    )
+    vision_openrouter_base_url: str = Field(
+        default_factory=lambda: os.getenv("OCR_VISION_OPENROUTER_BASE_URL") or os.getenv("OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1"),
+        description="OpenRouter OpenAI-compatible base URL",
+    )
     vision_timeout_seconds: float = Field(
         default_factory=lambda: float(os.getenv("OCR_VISION_TIMEOUT_SECONDS", "120")),
         description="Per-page request timeout for the vision model",

@@ -352,3 +352,53 @@ def test_grade_multi_question_submission(sample_grading_request):
     assert sub_result.percentage == 90.0
     assert sub_result.grading_status == GradingStatus.COMPLETED
     assert not sub_result.review_required
+
+
+def test_programming_mode_and_rulebook_prompt_injection():
+    seen_prompts = []
+
+    class CapturingLLM:
+        def generate_structured(self, prompt, response_schema, system_instruction=None, **kwargs):
+            seen_prompts.append(prompt)
+            return response_schema.model_validate({
+                "criterion_evaluations": [
+                    {
+                        "criterion_id": "crit_default_1",
+                        "max_marks": 10.0,
+                        "awarded_marks": 8.0,
+                        "explanation": "Logic is sound.",
+                        "matched_concepts": ["BFS queue"],
+                        "missing_concepts": [],
+                    }
+                ],
+                "awarded_marks": 8.0,
+                "overall_explanation": "Logic is sound.",
+                "strengths": ["Correct loop structure"],
+                "areas_for_improvement": [],
+                "confidence": 0.9,
+            })
+
+    from app.grading.evidence_retriever import EvidenceRetrievalResult
+    mock_ev = MagicMock()
+    mock_ev.retrieve_for_question.return_value = EvidenceRetrievalResult(
+        course_context="Context", evidence_snippets=[], source_references=[], has_sufficient_evidence=False, retrieved_chunks=[]
+    )
+    evaluator = AnswerEvaluator(gemini_client=CapturingLLM(), evidence_retriever=mock_ev)
+    req = GradingRequest(
+        course_id="cs101",
+        assignment_id="a1",
+        submission_id="s1",
+        question_id="q1",
+        question_text="Write BFS in Python.",
+        question_max_marks=10.0,
+        student_answer="Def bfs():\nPass",
+        question_mode="programming",
+        programming_language="Python",
+        rulebook_text="Award 0 marks if recursion is used instead of queue.",
+        syllabus_text="Unit 2: Graph traversals (BFS, DFS).",
+    )
+    res = evaluator.grade_submission(submission_id="s1", assignment_id="a1", requests=[req])
+    assert res.question_results[0].awarded_marks == 8.0
+    assert "NEGLECT handwritten indentation/whitespace shifts and capital/small letter casing" in seen_prompts[0]
+    assert "Award 0 marks if recursion is used instead of queue." in seen_prompts[0]
+    assert "Unit 2: Graph traversals (BFS, DFS)." in seen_prompts[0]

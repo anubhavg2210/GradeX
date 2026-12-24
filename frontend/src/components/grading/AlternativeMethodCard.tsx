@@ -106,25 +106,31 @@ export function AlternativeMethodCard({
 
       {valid && (
         <div style={{ display: "grid", gap: 6, paddingTop: 8, borderTop: "1px dashed var(--line)" }}>
-          <label style={{ display: "inline-flex", alignItems: "center", gap: 8, fontWeight: 600, color: "var(--ink)" }}>
-            <input
-              type="checkbox"
-              checked={bonus !== null}
-              disabled={disabled || cap <= 0}
-              onChange={(event) =>
-                onBonusChange(
-                  event.target.checked
-                    ? { marks: method.suggested_bonus > 0 ? method.suggested_bonus : Math.min(0.5, cap), reason: defaultBonusReason(method) }
-                    : null,
-                )
-              }
-            />
-            <Award size={14} aria-hidden="true" />
-            Award bonus marks on this question
-            {method.suggested_bonus > 0 && (
-              <small style={{ fontWeight: 500, color: "var(--muted)" }}>(suggested +{formatMarks(method.suggested_bonus)})</small>
-            )}
-          </label>
+          {cap <= 0 ? (
+            <small style={{ color: "var(--muted)", fontWeight: 500 }}>
+              Extra marks: 0 (teacher configured no extra marks for out-of-notes answers on this question)
+            </small>
+          ) : (
+            <label style={{ display: "inline-flex", alignItems: "center", gap: 8, fontWeight: 600, color: "var(--ink)" }}>
+              <input
+                type="checkbox"
+                checked={bonus !== null}
+                disabled={disabled || cap <= 0}
+                onChange={(event) =>
+                  onBonusChange(
+                    event.target.checked
+                      ? { marks: method.suggested_bonus > 0 ? method.suggested_bonus : Math.min(0.5, cap), reason: defaultBonusReason(method) }
+                      : null,
+                  )
+                }
+              />
+              <Award size={14} aria-hidden="true" />
+              Award bonus marks on this question
+              {method.suggested_bonus > 0 && (
+                <small style={{ fontWeight: 500, color: "var(--muted)" }}>(suggested +{formatMarks(method.suggested_bonus)})</small>
+              )}
+            </label>
+          )}
           {bonus !== null && (
             <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
               <span style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>

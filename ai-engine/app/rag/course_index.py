@@ -205,6 +205,9 @@ class CourseMaterialIndex:
                         "duplicate": True, "chunks_indexed": 0, "chunks_skipped": info.get("chunks", 0),
                         "course_chunk_count": self.store.chunk_count(course_id),
                     }
+            if material_id in existing:
+                # Re-indexing an existing material_id: purge stale chunks first so nothing is orphaned.
+                self.store.delete_documents(course_id=course_id, document_id=material_id)
 
             chunks = self.chunker.chunk_document_pages(
                 pages=[{"text": p["text"], "page_number": int(p.get("page_number") or i + 1)}

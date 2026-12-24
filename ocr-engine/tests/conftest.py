@@ -10,9 +10,13 @@ import pymupdf
 os.environ.setdefault("OCR_PRELOAD_MODELS", "false")
 # Never call the real OCR.space API (or spend its quota) from tests; OCR.space tests use mocks.
 os.environ["OCR_SPACE_API_KEY"] = ""
-# Same for the Gemini vision page reader; vision tests inject a mocked client.
+# Same for the Gemini/Groq/OpenRouter vision page readers; vision tests inject mocked clients.
 os.environ["OCR_VISION_API_KEY"] = ""
 os.environ["GEMINI_API_KEY"] = ""
+os.environ["OCR_VISION_GROQ_API_KEY"] = ""
+os.environ["GROQ_API_KEY"] = ""
+os.environ["OCR_VISION_OPENROUTER_API_KEY"] = ""
+os.environ["OPENROUTER_API_KEY"] = ""
 # Keep test jobs out of the real ocr-engine/storage folder (must be set before app.api.config is imported).
 os.environ.setdefault("OCR_STORAGE_ROOT", tempfile.mkdtemp(prefix="GradeX-ocr-tests-"))
 

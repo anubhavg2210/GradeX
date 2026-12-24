@@ -298,7 +298,15 @@ export function LateSubmissionsPage() {
 
   const onDecided = (updated: Submission) =>
     setSubmissions((current) =>
-      current.map((item) => (item.id === updated.id ? { ...item, late: updated.late } : item))
+      current.map((item) =>
+        item.id === updated.id
+          ? {
+              ...updated,
+              grading: item.grading ?? updated.grading,
+              ocr: item.ocr.extractedText ? item.ocr : updated.ocr,
+            }
+          : item
+      )
     );
 
   return (

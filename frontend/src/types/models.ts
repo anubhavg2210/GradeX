@@ -30,9 +30,12 @@ export interface Question {
   marks: number;
   expectedAnswer: string;
   options?: string[];
+  optionIds?: string[];
   correctOption?: number;
   /** Subjective only: the teacher's answering instructions for this question (shown to students). */
   instructions?: string;
+  extraMarksPolicy?: "none" | "bonus";
+  extraMarksCap?: number;
 }
 
 export interface RubricCriterion {
@@ -60,6 +63,11 @@ export interface Assignment {
   submissionType: "PDF" | "MCQ" | "Mixed";
   questions: Question[];
   rubricId: string;
+  syllabusText?: string | null;
+  rulebookText?: string | null;
+  questionMode?: "standard" | "programming";
+  programmingLanguage?: string | null;
+  allowOutOfNotes?: boolean;
 }
 
 export interface OCRResult {

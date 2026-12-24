@@ -12,7 +12,7 @@ from app import server
 from app.grading.evaluator import AnswerEvaluator
 from app.rag.course_index import CourseMaterialIndex
 from app.server import _segment_answers
-from tests.test_grading_endpoint import FakeEvaluator
+from test.test_grading_endpoint import FakeEvaluator
 
 TRANSCRIPT = """[Page 1]
 1.Describe the physical structure of the stupa as outlined in the course notes.

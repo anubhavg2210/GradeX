@@ -1,5 +1,6 @@
 import axios from "axios";
 import { api } from "./api";
+import { clearClaimedChecks } from "../lib/autoAnswerCheck";
 import type { User } from "../types/models";
 
 const supabaseUrl = import.meta.env.VITE_SUPABASE_URL as string | undefined;
@@ -76,4 +77,5 @@ export async function updateDisplayName(displayName: string): Promise<void> {
 
 export function signOut(): void {
   sessionStorage.removeItem("tg_access_token");
+  clearClaimedChecks();
 }

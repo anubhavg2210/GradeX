@@ -1,15 +1,49 @@
 import { useState } from "react";
 import { useNavigate } from "react-router-dom";
-import { CalendarDays, ChevronRight, FileText, Pencil, Plus } from "lucide-react";
+import { ArchiveRestore, CalendarDays, ChevronRight, FileText, Pencil, Plus, Trash2 } from "lucide-react";
 import { useAppState } from "../../App";
-import { Button, Panel, StatusBadge } from "../../components/ui";
+import { Button, Panel, StatusBadge, useToast } from "../../components/ui";
 import { formatDate } from "../../lib/utils";
+import { assignmentService, extractErrorMessage } from "../../services/api";
 
 export function AssignmentsPage() {
   const navigate = useNavigate();
-  const { user, assignments: assignmentList, courses: courseList } = useAppState();
+  const toast = useToast();
+  const { user, assignments: assignmentList, setAssignments, courses: courseList } = useAppState();
   const student = user?.role === "student";
   const [selectedCourse, setSelectedCourse] = useState("all");
+  const [busyId, setBusyId] = useState<string | null>(null);
+
+  const handleUnpublish = async (id: string) => {
+    setBusyId(id);
+    try {
+      const updated = await assignmentService.unpublishAssignment(id);
+      setAssignments((prev) => prev.map((item) => (item.id === id ? updated : item)));
+      toast("Assignment moved back to Draft.", "success");
+    } catch (error) {
+      toast(extractErrorMessage(error, "Could not unpublish assignment."), "info");
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleDelete = async (id: string, title: string, state: string) => {
+    const prompt =
+      state === "Published"
+        ? `Delete "${title}"? Published assignments with submissions cannot be deleted.`
+        : `Delete draft assignment "${title}"?`;
+    if (!window.confirm(prompt)) return;
+    setBusyId(id);
+    try {
+      await assignmentService.deleteAssignment(id);
+      setAssignments((prev) => prev.filter((item) => item.id !== id));
+      toast("Assignment deleted.", "success");
+    } catch (error) {
+      toast(extractErrorMessage(error, "Could not delete assignment."), "info");
+    } finally {
+      setBusyId(null);
+    }
+  };
 
   const items = student
     ? assignmentList.filter((assignment) => assignment.state === "Published")
@@ -85,14 +119,38 @@ export function AssignmentsPage() {
                 </div>
                 <StatusBadge status={state} />
                 {!student && (
-                  <Button
-                    variant="secondary"
-                    size="sm"
-                    onClick={() => navigate(`/app/assignment/${assignment.id}/edit`)}
-                  >
-                    <Pencil size={13} />
-                    Edit
-                  </Button>
+                  <>
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      disabled={busyId === assignment.id}
+                      onClick={() => navigate(`/app/assignment/${assignment.id}/edit`)}
+                    >
+                      <Pencil size={13} />
+                      Edit
+                    </Button>
+                    {assignment.state === "Published" && (
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        disabled={busyId === assignment.id}
+                        onClick={() => void handleUnpublish(assignment.id)}
+                      >
+                        <ArchiveRestore size={13} />
+                        Unpublish
+                      </Button>
+                    )}
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      disabled={busyId === assignment.id}
+                      aria-label={`Delete ${assignment.title}`}
+                      onClick={() => void handleDelete(assignment.id, assignment.title, assignment.state)}
+                    >
+                      <Trash2 size={13} />
+                      Delete
+                    </Button>
+                  </>
                 )}
                 <Button
                   variant="secondary"

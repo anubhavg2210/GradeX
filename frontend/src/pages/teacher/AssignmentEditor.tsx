@@ -22,6 +22,7 @@ function QuestionEditor({
   onDelete,
   onMove,
   files,
+  allowOutOfNotes,
 }: {
   question: Question;
   index: number;
@@ -30,6 +31,7 @@ function QuestionEditor({
   onMove: () => void;
   /** "Attach picture or PDF" field for this question. */
   files?: ReactNode;
+  allowOutOfNotes?: boolean;
 }) {
   return (
     <article className="question-card">
@@ -89,6 +91,55 @@ function QuestionEditor({
           placeholder="Provide expected reasoning, rubrics guidelines, and key concepts."
         />
       </div>
+      {question.type === "Subjective" && allowOutOfNotes && (
+        <div
+          className="field-row"
+          style={{
+            marginTop: "8px",
+            padding: "8px 10px",
+            background: "#F7F9F5",
+            borderRadius: "8px",
+            border: "1px solid #E2E8DC",
+            alignItems: "center",
+          }}
+        >
+          <div className="field-block" style={{ margin: 0, flex: 1 }}>
+            <label htmlFor={`extra-policy-${question.id}`} style={{ fontSize: "12px" }}>
+              Out-of-notes web-verified answer policy
+            </label>
+            <select
+              id={`extra-policy-${question.id}`}
+              className="field-select"
+              value={question.extraMarksPolicy ?? "none"}
+              onChange={(event) => {
+                const policy = event.target.value as "none" | "bonus";
+                onChange({
+                  extraMarksPolicy: policy,
+                  extraMarksCap: policy === "bonus" ? (question.extraMarksCap && question.extraMarksCap > 0 ? question.extraMarksCap : 1) : 0,
+                });
+              }}
+            >
+              <option value="none">No extra marks (0 bonus)</option>
+              <option value="bonus">Give extra marks (teacher-set cap)</option>
+            </select>
+          </div>
+          {(question.extraMarksPolicy ?? "none") === "bonus" && (
+            <div className="field-block" style={{ margin: 0, width: "130px" }}>
+              <label htmlFor={`extra-cap-${question.id}`} style={{ fontSize: "12px" }}>Extra marks cap</label>
+              <input
+                id={`extra-cap-${question.id}`}
+                className="field-input"
+                type="number"
+                min={0.5}
+                max={50}
+                step={0.5}
+                value={question.extraMarksCap ?? 1}
+                onChange={(event) => onChange({ extraMarksCap: Math.max(0, Number(event.target.value) || 0) })}
+              />
+            </div>
+          )}
+        </div>
+      )}
       {question.type === "MCQ" && (
         <div className="mcq-options">
           {(question.options ?? ["Option A", "Option B", "Option C", "Option D"]).map((option, optionIndex) => (
@@ -119,7 +170,15 @@ function QuestionEditor({
   );
 }
 
-const MATERIAL_EXTENSIONS = ["pdf", "docx", "pptx", "txt", "md"];
+const MATERIAL_EXTENSIONS = ["pdf", "docx", "pptx", "txt", "md", "png", "jpg", "jpeg", "webp"];
+
+function defaultOneWeekDueAt(): string {
+  const target = new Date(Date.now() + 7 * 86_400_000);
+  const y = target.getFullYear();
+  const m = String(target.getMonth() + 1).padStart(2, "0");
+  const d = String(target.getDate()).padStart(2, "0");
+  return `${y}-${m}-${d}T23:59`;
+}
 const MAX_MATERIAL_FILE_BYTES = 25 * 1024 * 1024;
 
 type AttachedMaterial = ExtractedCourseMaterial & { id: string };
@@ -144,7 +203,7 @@ function useAttachments(maxChars: number, notesHeading: string) {
     for (const file of Array.from(files)) {
       const extension = file.name.split(".").pop()?.toLowerCase() ?? "";
       if (!MATERIAL_EXTENSIONS.includes(extension)) {
-        toast(`${file.name}: attach a PDF, DOCX, PPTX or TXT file.`, "info");
+        toast(`${file.name}: attach a PDF, DOCX, PPTX, TXT or image (PNG/JPG/WebP) file.`, "info");
         continue;
       }
       if (file.size > MAX_MATERIAL_FILE_BYTES) {
@@ -225,7 +284,7 @@ function AttachmentField({
           className="visually-hidden"
           type="file"
           multiple
-          accept=".pdf,.docx,.pptx,.txt,.md"
+          accept=".pdf,.docx,.pptx,.txt,.md,.png,.jpg,.jpeg,.webp"
           onChange={(event) => {
             void attachments.attach(event.target.files);
             event.target.value = "";
@@ -235,7 +294,7 @@ function AttachmentField({
           <Paperclip size={13} />
           {buttonLabel}
         </Button>
-        <small>PDF, DOCX, PPTX or TXT · up to 25 MB each · or drop files here</small>
+        <small>PDF, DOCX, PPTX, TXT or handwritten photo (PNG/JPG/WebP) · up to 25 MB each</small>
       </div>
 
       {(materials.length > 0 || extracting > 0) && (
@@ -299,6 +358,7 @@ function toLocalInputValue(iso: string): string {
 
 export function AssignmentEditor({
   courses: courseList,
+  assignments: existingAssignments,
   setAssignments,
 }: {
   courses: Course[];
@@ -319,13 +379,27 @@ export function AssignmentEditor({
   ]);
   const [title, setTitle] = useState("");
   const [description, setDescription] = useState("");
-  const [dueAt, setDueAt] = useState("2026-11-15T23:59");
+  const [dueAt, setDueAt] = useState(() => defaultOneWeekDueAt());
+  const [questionMode, setQuestionMode] = useState<"standard" | "programming">("standard");
+  const [programmingLanguage, setProgrammingLanguage] = useState("");
+  const [allowOutOfNotes, setAllowOutOfNotes] = useState(false);
+  const [savedSyllabusText, setSavedSyllabusText] = useState("");
+  const [savedRulebookText, setSavedRulebookText] = useState("");
+  const [extractingPolicyField, setExtractingPolicyField] = useState<"syllabus" | "rulebook" | null>(null);
+  const syllabusFileRef = useRef<HTMLInputElement>(null);
+  const rulebookFileRef = useRef<HTMLInputElement>(null);
   const [difficulty, setDifficulty] = useState("Mixed");
   const [count, setCount] = useState("3");
   const [type, setType] = useState<"Subjective" | "MCQ" | "Mixed">("Mixed");
   const [topic, setTopic] = useState("");
   const [aiTotalMarks, setAiTotalMarks] = useState("20");
   const [generating, setGenerating] = useState(false);
+  const [paperFilename, setPaperFilename] = useState("");
+  const [paperOcrText, setPaperOcrText] = useState("");
+  const [paperOcrWarnings, setPaperOcrWarnings] = useState<string[]>([]);
+  const [paperLoadingOcr, setPaperLoadingOcr] = useState(false);
+  const [paperParsing, setPaperParsing] = useState(false);
+  const paperInputRef = useRef<HTMLInputElement>(null);
   const [saving, setSaving] = useState(false);
   const [courseId, setCourseId] = useState(searchParams.get("courseId") ?? courseList[0]?.id ?? "");
   // Attached while creating the assignment and only used for AI drafting; neither is stored.
@@ -353,6 +427,11 @@ export function AssignmentEditor({
         setOriginalDueAt(localDue);
         setCourseId(existing.courseId);
         setQuestions(existing.questions.map((q) => ({ ...q, id: crypto.randomUUID() })));
+        setQuestionMode(existing.questionMode ?? "standard");
+        setProgrammingLanguage(existing.programmingLanguage ?? "");
+        setAllowOutOfNotes(Boolean(existing.allowOutOfNotes));
+        setSavedSyllabusText(existing.syllabusText ?? "");
+        setSavedRulebookText(existing.rulebookText ?? "");
       })
       .catch((err) => {
         if (cancelled) return;
@@ -412,7 +491,7 @@ export function AssignmentEditor({
         difficulty: difficulty.toLowerCase() as "easy" | "medium" | "hard" | "mixed",
         totalMarks: targetMarks,
         courseMaterial: courseMaterial.text || undefined,
-        syllabus: syllabus.text || undefined,
+        syllabus: [savedSyllabusText.trim(), savedRulebookText.trim(), syllabus.text].filter(Boolean).join("\n\n") || undefined,
       });
       // Replace the editor's blank starter question(s); otherwise append to the teacher's work.
       const editorIsBlank = questions.every((q) => !q.prompt.trim() && !q.expectedAnswer.trim());
@@ -431,6 +510,64 @@ export function AssignmentEditor({
       toast(extractErrorMessage(err, "AI generation failed. Try again."), "info");
     } finally {
       setGenerating(false);
+    }
+  };
+
+  const applyDraftQuestions = (draft: Awaited<ReturnType<typeof aiAssignmentService.generateDraft>>, label: string) => {
+    const editorIsBlank = questions.every((q) => !q.prompt.trim() && !q.expectedAnswer.trim());
+    setQuestions((current) => (editorIsBlank ? draft.questions : [...current, ...draft.questions]));
+    if (!title.trim()) setTitle(draft.title);
+    if (!description.trim() && draft.instructions) setDescription(draft.instructions);
+    toast(
+      `Added ${draft.questions.length} ${label} question${draft.questions.length === 1 ? "" : "s"}. Review marks and answer keys before saving.`
+    );
+  };
+
+  const handleQuestionPaperUpload = async (files: FileList | null) => {
+    const file = files?.[0];
+    if (!file) return;
+    setPaperLoadingOcr(true);
+    setPaperOcrWarnings([]);
+    try {
+      const res = await aiAssignmentService.ocrQuestionPaper(file);
+      setPaperFilename(res.filename);
+      setPaperOcrText(res.raw_text);
+      const pageWarnings = res.pages.flatMap((p) => p.warnings.map((w) => `Page ${p.page_number}: ${w}`));
+      setPaperOcrWarnings([...(res.warnings ?? []), ...pageWarnings]);
+      toast("Question paper OCR complete. Review or edit any misread text before extracting questions.");
+    } catch (err) {
+      toast(extractErrorMessage(err, "Could not run OCR on the uploaded question paper."), "info");
+    } finally {
+      setPaperLoadingOcr(false);
+      if (paperInputRef.current) paperInputRef.current.value = "";
+    }
+  };
+
+  const handleParseQuestionPaper = async () => {
+    if (paperOcrText.trim().length < 10) {
+      toast("Upload a question paper or enter its OCR text first.", "info");
+      return;
+    }
+    if (extractingCount > 0) {
+      toast("Wait for attached notes/syllabus files to finish reading.", "info");
+      return;
+    }
+    const targetMarks = Math.floor(Number(aiTotalMarks));
+    setPaperParsing(true);
+    try {
+      const draft = await aiAssignmentService.parseQuestionPaper({
+        paperText: paperOcrText,
+        totalMarks: Number.isFinite(targetMarks) && targetMarks > 0 ? targetMarks : undefined,
+        title: title.trim() || paperFilename.replace(/\.[^.]+$/, "") || undefined,
+        courseMaterial: courseMaterial.text || undefined,
+        syllabus: [savedSyllabusText.trim(), savedRulebookText.trim(), syllabus.text].filter(Boolean).join("\n\n") || undefined,
+        teacherInstructions: description.trim() || undefined,
+      });
+      applyDraftQuestions(draft, "parsed");
+    } catch (err) {
+      toast(extractErrorMessage(err, "Could not extract questions from OCR text."), "info");
+    } finally {
+      setPaperParsing(false);
     }
   };
 
@@ -467,6 +604,11 @@ export function AssignmentEditor({
           dueAt: dueAt !== originalDueAt ? deadline.toISOString() : undefined,
           totalMarks: total,
           questions: questions.map((q) => ({ ...q, prompt: q.prompt.trim() })),
+          syllabusText: savedSyllabusText.trim() || null,
+          rulebookText: savedRulebookText.trim() || null,
+          questionMode,
+          programmingLanguage: questionMode === "programming" ? programmingLanguage.trim() || null : null,
+          allowOutOfNotes,
         });
         if (state === "Published" && saved.state !== "Published") {
           saved = await assignmentService.publishAssignment(saved.id);
@@ -497,6 +639,11 @@ export function AssignmentEditor({
         dueAt: deadline.toISOString(),
         totalMarks: total,
         questions: questions.map((q) => ({ ...q, prompt: q.prompt.trim() })),
+        syllabusText: savedSyllabusText.trim() || null,
+        rulebookText: savedRulebookText.trim() || null,
+        questionMode,
+        programmingLanguage: questionMode === "programming" ? programmingLanguage.trim() || null : null,
+        allowOutOfNotes,
       });
 
       if (state === "Published") {
@@ -629,6 +776,7 @@ export function AssignmentEditor({
                   onChange={(patch) => updateQuestion(question.id, patch)}
                   onDelete={() => setQuestions((current) => current.filter((item) => item.id !== question.id))}
                   files={<QuestionFilesField questionKey={question.id} files={questionFiles} />}
+                  allowOutOfNotes={allowOutOfNotes}
                   onMove={() =>
                     setQuestions((current) => {
                       if (!index) return current;
@@ -776,6 +924,61 @@ export function AssignmentEditor({
                 "Generate question prompts"
               )}
             </Button>
+
+            <hr style={{ border: "none", borderTop: "1px solid #E7EBE3", margin: "18px 0" }} />
+
+            <div className="section-heading" style={{ marginBottom: "8px" }}>
+              <div>
+                <h2 style={{ fontSize: "15px" }}>Upload Question Paper (PDF / Photo)</h2>
+                <p>Run OCR on an existing paper or photo, fix any OCR typos, then extract questions &amp; answer keys.</p>
+              </div>
+              <Badge tone="sage">OCR</Badge>
+            </div>
+            <input
+              ref={paperInputRef}
+              type="file"
+              accept=".pdf,.png,.jpg,.jpeg,.webp"
+              style={{ display: "none" }}
+              onChange={(e) => void handleQuestionPaperUpload(e.target.files)}
+            />
+            <div style={{ display: "flex", gap: "8px", flexWrap: "wrap", marginBottom: "10px" }}>
+              <Button
+                variant="secondary"
+                disabled={paperLoadingOcr || paperParsing || saving}
+                onClick={() => paperInputRef.current?.click()}
+              >
+                <Upload size={14} />
+                {paperLoadingOcr ? "Running OCR…" : paperFilename ? `Re-upload (${paperFilename})` : "Upload question paper"}
+              </Button>
+              {paperOcrText && (
+                <Button
+                  disabled={paperParsing || paperLoadingOcr || saving}
+                  onClick={() => void handleParseQuestionPaper()}
+                >
+                  <Sparkles size={14} />
+                  {paperParsing ? "Extracting questions…" : "Extract questions into editor"}
+                </Button>
+              )}
+            </div>
+            {paperOcrWarnings.length > 0 && (
+              <div style={{ fontSize: "11px", color: "#8B5E1A", marginBottom: "8px" }}>
+                {paperOcrWarnings.map((w, i) => (
+                  <p key={i} style={{ margin: "2px 0" }}>• {w}</p>
+                ))}
+              </div>
+            )}
+            {paperOcrText && (
+              <div className="field-block" style={{ marginTop: "6px" }}>
+                <label htmlFor="paper-ocr-review">Detected question paper text (editable)</label>
+                <textarea
+                  id="paper-ocr-review"
+                  rows={8}
+                  value={paperOcrText}
+                  onChange={(e) => setPaperOcrText(e.target.value)}
+                  style={{ width: "100%", fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace", fontSize: "12px" }}
+                />
+              </div>
+            )}
           </Panel>
 
           <Panel className="editor-card">
@@ -820,6 +1023,177 @@ export function AssignmentEditor({
                 type="number"
                 value={total}
                 readOnly
+              />
+            </div>
+
+            <div className="field-block">
+              <label htmlFor="question-mode">Assignment mode</label>
+              <select
+                id="question-mode"
+                className="field-select"
+                value={questionMode}
+                onChange={(event) => setQuestionMode(event.target.value as "standard" | "programming")}
+              >
+                <option value="standard">Standard (theory / short / MCQ)</option>
+                <option value="programming">Programming (handwritten on-paper code)</option>
+              </select>
+              {questionMode === "programming" && (
+                <div style={{ marginTop: "8px" }}>
+                  <input
+                    className="field-input"
+                    value={programmingLanguage}
+                    onChange={(event) => setProgrammingLanguage(event.target.value)}
+                    placeholder="Language hint (e.g. Python, C++, Java — optional)"
+                    maxLength={60}
+                  />
+                  <small style={{ color: "#5C6E61", display: "block", marginTop: "4px" }}>
+                    AI grading checks logic &amp; flow while ignoring handwritten indentation and capitalization differences.
+                  </small>
+                </div>
+              )}
+            </div>
+
+            <div className="field-block">
+              <label style={{ display: "flex", alignItems: "center", gap: "8px", cursor: "pointer" }}>
+                <input
+                  type="checkbox"
+                  checked={allowOutOfNotes}
+                  onChange={(event) => setAllowOutOfNotes(event.target.checked)}
+                />
+                <span>Check answers out of notes on web</span>
+              </label>
+              <small style={{ color: "#5C6E61", display: "block", marginTop: "4px" }}>
+                When students answer using valid concepts beyond class notes, verify on web and award up to each question&apos;s extra marks cap (or 0).
+              </small>
+            </div>
+
+            <hr style={{ border: "none", borderTop: "1px solid #E7EBE3", margin: "14px 0" }} />
+
+            <div className="section-heading" style={{ marginBottom: "8px" }}>
+              <div>
+                <h2 style={{ fontSize: "14px" }}>Teacher-only Syllabus &amp; Rulebook</h2>
+                <p style={{ fontSize: "12px" }}>Stored with this assignment for rubric generation &amp; grading. Never shown to students.</p>
+              </div>
+              <Badge tone="gold">Teacher only</Badge>
+            </div>
+
+            {existingAssignments.some((a) => a.id !== editing?.id && (a.syllabusText || a.rulebookText)) && (
+              <div className="field-block">
+                <label htmlFor="copy-policy-select">Copy from previous assignment</label>
+                <select
+                  id="copy-policy-select"
+                  className="field-select"
+                  defaultValue=""
+                  onChange={(event) => {
+                    const source = existingAssignments.find((a) => a.id === event.target.value);
+                    if (!source) return;
+                    if (source.syllabusText) setSavedSyllabusText(source.syllabusText);
+                    if (source.rulebookText) setSavedRulebookText(source.rulebookText);
+                    toast(`Copied syllabus/rulebook from "${source.title}".`);
+                    event.target.value = "";
+                  }}
+                >
+                  <option value="">Select a previous assignment…</option>
+                  {existingAssignments
+                    .filter((a) => a.id !== editing?.id && (a.syllabusText || a.rulebookText))
+                    .map((a) => (
+                      <option key={a.id} value={a.id}>
+                        {a.title} ({a.syllabusText ? "Syllabus" : ""}{a.syllabusText && a.rulebookText ? " + " : ""}{a.rulebookText ? "Rulebook" : ""})
+                      </option>
+                    ))}
+                </select>
+              </div>
+            )}
+
+            <div className="field-block">
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "4px" }}>
+                <label htmlFor="teacher-syllabus-text" style={{ margin: 0 }}>Syllabus scope</label>
+                <div>
+                  <input
+                    ref={syllabusFileRef}
+                    type="file"
+                    accept=".pdf,.docx,.pptx,.txt,.md,.png,.jpg,.jpeg,.webp"
+                    style={{ display: "none" }}
+                    onChange={async (e) => {
+                      const file = e.target.files?.[0];
+                      if (!file) return;
+                      setExtractingPolicyField("syllabus");
+                      try {
+                        const res = await aiAssignmentService.extractCourseMaterial(file);
+                        setSavedSyllabusText((curr) => (curr.trim() ? `${curr.trim()}\n\n${res.text}` : res.text));
+                        toast(`Extracted syllabus from ${res.filename}.`);
+                      } catch (err) {
+                        toast(extractErrorMessage(err, "Could not extract syllabus file."), "info");
+                      } finally {
+                        setExtractingPolicyField(null);
+                        if (syllabusFileRef.current) syllabusFileRef.current.value = "";
+                      }
+                    }}
+                  />
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    disabled={extractingPolicyField !== null}
+                    onClick={() => syllabusFileRef.current?.click()}
+                  >
+                    <Upload size={12} />
+                    {extractingPolicyField === "syllabus" ? "Reading…" : "Upload PDF/Photo"}
+                  </Button>
+                </div>
+              </div>
+              <textarea
+                id="teacher-syllabus-text"
+                className="field-textarea"
+                rows={3}
+                value={savedSyllabusText}
+                onChange={(e) => setSavedSyllabusText(e.target.value)}
+                placeholder="Topics & curriculum boundaries (typed or extracted from handwritten photo/PDF)."
+              />
+            </div>
+
+            <div className="field-block">
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "4px" }}>
+                <label htmlFor="teacher-rulebook-text" style={{ margin: 0 }}>Grading rulebook</label>
+                <div>
+                  <input
+                    ref={rulebookFileRef}
+                    type="file"
+                    accept=".pdf,.docx,.pptx,.txt,.md,.png,.jpg,.jpeg,.webp"
+                    style={{ display: "none" }}
+                    onChange={async (e) => {
+                      const file = e.target.files?.[0];
+                      if (!file) return;
+                      setExtractingPolicyField("rulebook");
+                      try {
+                        const res = await aiAssignmentService.extractCourseMaterial(file);
+                        setSavedRulebookText((curr) => (curr.trim() ? `${curr.trim()}\n\n${res.text}` : res.text));
+                        toast(`Extracted rulebook from ${res.filename}.`);
+                      } catch (err) {
+                        toast(extractErrorMessage(err, "Could not extract rulebook file."), "info");
+                      } finally {
+                        setExtractingPolicyField(null);
+                        if (rulebookFileRef.current) rulebookFileRef.current.value = "";
+                      }
+                    }}
+                  />
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    disabled={extractingPolicyField !== null}
+                    onClick={() => rulebookFileRef.current?.click()}
+                  >
+                    <Upload size={12} />
+                    {extractingPolicyField === "rulebook" ? "Reading…" : "Upload PDF/Photo"}
+                  </Button>
+                </div>
+              </div>
+              <textarea
+                id="teacher-rulebook-text"
+                className="field-textarea"
+                rows={3}
+                value={savedRulebookText}
+                onChange={(e) => setSavedRulebookText(e.target.value)}
+                placeholder="Mandatory marking rules, partial-credit constraints, required steps, or deductions."
               />
             </div>
             <p className="modal-description">

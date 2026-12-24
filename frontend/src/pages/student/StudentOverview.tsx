@@ -9,10 +9,12 @@ export function StudentOverview() {
   const navigate = useNavigate();
   const { user, courses: courseList, assignments: assignmentList, joinedCourseIds, submissions: studentRows } = useAppState();
   const myCourses = courseList.filter((course) => joinedCourseIds.includes(course.id));
-  const myAssignments = assignmentList.filter((assignment) => assignment.state === "Published");
-  const published = studentRows.filter(
-    (item) => item.studentId === user?.id && item.state === "Published" && item.grading?.teacherApproved
-  );
+  const myAssignments = assignmentList
+    .filter((assignment) => assignment.state === "Published")
+    .sort((a, b) => Date.parse(a.dueAt) - Date.parse(b.dueAt));
+  const published = studentRows
+    .filter((item) => item.studentId === user?.id && item.state === "Published" && item.grading?.teacherApproved)
+    .sort((a, b) => Date.parse(b.submittedAt) - Date.parse(a.submittedAt));
   const latestPublished = published[0];
   const latestAssignment = latestPublished && assignmentList.find((item) => item.id === latestPublished.assignmentId);
 

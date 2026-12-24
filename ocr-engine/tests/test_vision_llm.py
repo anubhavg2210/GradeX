@@ -20,7 +20,9 @@ from app.recognition.ocr_space import OCRSpaceClient
 from app.recognition.recognition_pipeline import recognize_page
 from app.recognition.vision_llm import (
     RESPONSE_SCHEMA,
+    FallbackVisionClient,
     GeminiVisionClient,
+    OpenAIVisionClient,
     VisionBlock,
     VisionLLMError,
     VisionPageAnalysis,
@@ -344,3 +346,63 @@ def test_math_stage_keeps_vision_latex_and_skips_prose(tmp_path: Path):
     assert math_res.status == "completed"
     assert math_res.combined_latex == region.latex
     assert any(s.structure_type == "fraction" for s in region.structures)
+
+
+def test_openai_vision_client_and_groq_openrouter_gemini_failover(monkeypatch):
+    calls: list[str] = []
+
+    def fake_post(url, headers, json, timeout):
+        calls.append(url)
+        if "groq" in url:
+            return _Resp(status_code=429, text="rate limit")
+        if "openrouter" in url:
+            return _Resp(
+                payload={
+                    "choices": [
+                        {"message": {"content": "```json\n" + globals()["json"].dumps(MIXED_PAGE) + "\n```"}}
+                    ]
+                }
+            )
+        return _Resp(payload=_gemini_body(MIXED_PAGE))
+
+    monkeypatch.setattr(httpx, "post", fake_post)
+    mgr = ModelManager(
+        RecognitionConfig(
+            backend="ocrspace",
+            vision_groq_api_key="gq-k",
+            vision_openrouter_api_key="or-k",
+            vision_api_key="gm-k",
+        )
+    )
+    mgr._init_vision()
+    assert isinstance(mgr.vision_client, FallbackVisionClient)
+    assert [c.provider if hasattr(c, "provider") else "gemini" for c in mgr.vision_client.clients] == [
+        "groq",
+        "openrouter",
+        "gemini",
+    ]
+    analysis = mgr.vision_client.analyze_page(_page())
+    assert len(analysis.blocks) == 6
+    assert analysis.model_version.startswith("openrouter-vision:")
+    assert len(calls) == 2 and "groq" in calls[0] and "openrouter" in calls[1]
+
+    # When OpenRouter also fails, Gemini answers
+    def fake_post_all(url, headers, json, timeout):
+        if "groq" in url:
+            return _Resp(status_code=503, text="busy")
+        if "openrouter" in url:
+            return _Resp(status_code=500, text="err")
+        return _Resp(payload=_gemini_body(MIXED_PAGE))
+
+    monkeypatch.setattr(httpx, "post", fake_post_all)
+    mgr2 = ModelManager(
+        RecognitionConfig(
+            backend="ocrspace",
+            vision_groq_api_key="gq-k",
+            vision_openrouter_api_key="or-k",
+            vision_api_key="gm-k",
+        )
+    )
+    mgr2._init_vision()
+    analysis2 = mgr2.vision_client.analyze_page(_page())
+    assert analysis2.model_version.startswith("gemini-vision:")

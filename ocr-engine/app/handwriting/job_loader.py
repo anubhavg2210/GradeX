@@ -38,7 +38,13 @@ def pages_from_result(job_dir: Path, result: Dict[str, Any]) -> List[Dict[str, A
             box = block.get("bounding_box") or {}
             if not box:
                 continue
-            blocks.append({"text": block.get("text", ""), "bbox": (box["x1"], box["y1"], box["x2"], box["y2"])})
+            meta = block.get("metadata") or {}
+            blocks.append({
+                "text": block.get("text", ""),
+                "bbox": (box["x1"], box["y1"], box["x2"], box["y2"]),
+                "type": block.get("type"),
+                "handwritten": block["handwritten"] if "handwritten" in block else meta.get("handwritten"),
+            })
         pages.append({"page_number": int(page["page_number"]), "image": image, "blocks": blocks})
     return pages
 

@@ -142,12 +142,74 @@ def _normalized(text: str) -> str:
     return re.sub(r"[^a-z0-9]", "", text.lower())
 
 
+def _slice_paragraph_lines(
+    crop_bgr: np.ndarray,
+    bbox: Tuple[int, int, int, int],
+    text: str,
+) -> List[Tuple[Tuple[int, int, int, int], str, np.ndarray]]:
+    """Split a tall multi-line paragraph block into single handwritten lines via horizontal ink projection."""
+    h, w = crop_bgr.shape[:2]
+    if h < 10 or w < 10:
+        return []
+    # Only try line splitting when the block is tall enough to hold 2+ lines.
+    if h < 95:
+        return [(bbox, text, crop_bgr)]
+
+    gray = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2GRAY) if crop_bgr.ndim == 3 else crop_bgr
+    _, ink = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
+    # Connect characters horizontally along each line so word spaces don't break a line,
+    # and bridge tiny vertical gaps (e.g. i-dots) within a line.
+    horiz = cv2.dilate(ink, np.ones((1, max(15, min(41, w // 12))), np.uint8))
+    row_has_ink = (horiz > 0).sum(axis=1) >= max(3, int(0.015 * w))
+
+    # Find contiguous active y-intervals and merge narrow vertical gaps (<= 6 px).
+    raw_bands: List[Tuple[int, int]] = []
+    start: Optional[int] = None
+    for y, active in enumerate(row_has_ink):
+        if active and start is None:
+            start = y
+        elif not active and start is not None:
+            raw_bands.append((start, y))
+            start = None
+    if start is not None:
+        raw_bands.append((start, h))
+
+    merged: List[Tuple[int, int]] = []
+    for top, bottom in raw_bands:
+        if merged and top - merged[-1][1] <= 6:
+            merged[-1] = (merged[-1][0], bottom)
+        else:
+            merged.append((top, bottom))
+
+    bands = [(t, b) for t, b in merged if (b - t) >= 18 and w >= 2 * (b - t)]
+    if len(bands) <= 1:
+        return [(bbox, text, crop_bgr)]
+
+    x1, y1, x2, _ = bbox
+    text_lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    slices: List[Tuple[Tuple[int, int, int, int], str, np.ndarray]] = []
+    for i, (top, bottom) in enumerate(bands):
+        pad_top = max(0, top - 2)
+        pad_bottom = min(h, bottom + 2)
+        sub_crop = crop_bgr[pad_top:pad_bottom, :]
+        if text_lines:
+            lo = (i * len(text_lines)) // len(bands)
+            hi = max(lo + 1, ((i + 1) * len(text_lines)) // len(bands))
+            sub_text = " ".join(text_lines[lo:hi])
+        else:
+            sub_text = text
+        slices.append(((x1, y1 + pad_top, x2, y1 + pad_bottom), sub_text, sub_crop))
+    return slices
+
+
 def collect_lines(pages: Sequence[Dict[str, Any]]) -> List[LineSample]:
     """pages: [{"page_number", "image" (BGR), "blocks": [{"text", "bbox": (x1,y1,x2,y2)}]}] in reading order."""
     # Printed letterheads/footers repeat on several pages; they are not the student's handwriting.
     seen_on: Dict[str, set] = {}
     for page in pages:
         for block in page["blocks"]:
+            if block.get("type") == "printed" or block.get("handwritten") is False:
+                continue
             key = _normalized(block.get("text", ""))
             if len(key) >= 6:
                 seen_on.setdefault(key, set()).add(page["page_number"])
@@ -157,14 +219,17 @@ def collect_lines(pages: Sequence[Dict[str, Any]]) -> List[LineSample]:
     for page in pages:
         image = page["image"]
         for block in page["blocks"]:
+            if block.get("type") == "printed" or block.get("handwritten") is False:
+                continue
             text = block.get("text", "") or ""
             if not _is_prose(text) or _normalized(text) in repeated:
                 continue
             x1, y1, x2, y2 = (int(v) for v in block["bbox"])
             crop = image[max(0, y1):max(0, y2), max(0, x1):max(0, x2)]
-            features = line_features(crop)
-            if features is not None:
-                samples.append(LineSample(page["page_number"], (x1, y1, x2, y2), text, features, crop))
+            for slice_bbox, slice_text, slice_crop in _slice_paragraph_lines(crop, (x1, y1, x2, y2), text):
+                features = line_features(slice_crop)
+                if features is not None:
+                    samples.append(LineSample(page["page_number"], slice_bbox, slice_text, features, slice_crop))
     return samples
 
 

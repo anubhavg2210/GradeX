@@ -120,6 +120,10 @@ class GradingCorrectionsRequest(BaseModel):
     """The full set of corrections for a submission (replaces any previously saved ones)."""
 
     corrections: List[GradingCorrectionIn] = Field(default_factory=list, max_length=50)
+    recheck_unapproved: bool = Field(
+        default=False,
+        description="When true, automatically re-check other unapproved (pending_review) submissions for the same assignment.",
+    )
 
 
 class GradingCorrection(BaseModel):

@@ -1,7 +1,7 @@
 import { useEffect, useState, type Dispatch, type SetStateAction } from "react";
 import { claimAutoCheck } from "../../lib/autoAnswerCheck";
 import { useNavigate, useParams } from "react-router-dom";
-import { ArrowLeft, Check, ShieldCheck } from "lucide-react";
+import { ArrowLeft, Check, ExternalLink, ShieldCheck } from "lucide-react";
 import { useAppState } from "../../App";
 import { Badge, Button, Panel, StatusBadge, useToast } from "../../components/ui";
 import { IntegrationNotice } from "../../components/common/IntegrationNotice";
@@ -21,6 +21,23 @@ import {
   type BackendIntegrityReport,
 } from "../../services/api";
 import type { Submission } from "../../types/models";
+
+function baseScoreFromSubmission(sub: Submission | undefined): number {
+  return Math.round(((sub?.grading?.scoreBeforeLatePenalty ?? sub?.grading?.suggestedScore ?? 0) - (sub?.grading?.bonusMarks ?? 0)) * 100) / 100;
+}
+
+function bonusesFromQuestions(
+  questions: Array<{ number: number; bonusMarks?: number | null; bonusReason?: string | null; bonus_marks?: number | null; bonus_reason?: string | null }> | undefined
+): Record<number, BonusDraft> {
+  return Object.fromEntries(
+    (questions ?? [])
+      .filter((q) => (q.bonusMarks ?? q.bonus_marks ?? 0) > 0)
+      .map((q) => [
+        q.number,
+        { marks: (q.bonusMarks ?? q.bonus_marks) as number, reason: q.bonusReason ?? q.bonus_reason ?? "" },
+      ])
+  );
+}
 
 function HandwritingSamples({ title, samples }: { title: string; samples: BackendHandwritingSample[] }) {
   return (
@@ -101,17 +118,11 @@ export function GradingReviewPage({
   const student = submission ? names[submission.studentId] : undefined;
 
   // A published total may include bonus marks; the score box holds the mark out of the maximum.
-  const [score, setScore] = useState<number>(
-    (submission?.grading?.suggestedScore ?? 0) - (submission?.grading?.bonusMarks ?? 0)
-  );
+  const [score, setScore] = useState<number>(() => baseScoreFromSubmission(submission));
   // Bonus marks per question number (e.g. for a correct method the course did not teach). Pre-filled from
   // an already-published grade so re-publishing keeps them unless the teacher removes them.
   const [bonuses, setBonuses] = useState<Record<number, BonusDraft>>(() =>
-    Object.fromEntries(
-      (submission?.grading?.questionResults ?? [])
-        .filter((q) => (q.bonusMarks ?? 0) > 0)
-        .map((q) => [q.number, { marks: q.bonusMarks as number, reason: q.bonusReason ?? "" }])
-    )
+    bonusesFromQuestions(submission?.grading?.questionResults)
   );
   const setBonus = (questionNumber: number, bonus: BonusDraft | null) =>
     setBonuses((current) => {
@@ -129,6 +140,8 @@ export function GradingReviewPage({
   const [integrityReport, setIntegrityReport] = useState<Awaited<ReturnType<typeof submissionService.getIntegrity>> | null>(null);
   const [integrityError, setIntegrityError] = useState("");
   const [integrityLoading, setIntegrityLoading] = useState(false);
+  const [pdfLoading, setPdfLoading] = useState(false);
+  const [dismissingSignal, setDismissingSignal] = useState<string | null>(null);
   const [ocrText, setOcrText] = useState("");
   const [ocrConfidence, setOcrConfidence] = useState<number | null>(null);
   const [ocrNotice, setOcrNotice] = useState("");
@@ -141,6 +154,7 @@ export function GradingReviewPage({
   const [draftMarks, setDraftMarks] = useState(0);
   const [draftNote, setDraftNote] = useState("");
   const [savingCorrections, setSavingCorrections] = useState(false);
+  const [recheckClassmates, setRecheckClassmates] = useState(true);
   const [correctionError, setCorrectionError] = useState("");
 
   // Show the last stored AI answer check; if none exists yet, run one automatically (once per
@@ -150,6 +164,11 @@ export function GradingReviewPage({
     setAnswerCheckError("");
     setCorrections([]);
     setEditingQuestion(null);
+    setScore(baseScoreFromSubmission(submission));
+    setBonuses(bonusesFromQuestions(submission?.grading?.questionResults));
+    setFeedback(submission?.grading?.feedback?.comment ?? "");
+    setShowSolutions(true);
+    setPublishError("");
     if (!submission) return;
     let active = true;
     const id = submission.id;
@@ -198,7 +217,10 @@ export function GradingReviewPage({
         .getPublishedResult(id)
         .then((grade) => {
           if (!active || !grade) return;
-          setScore(grade.final_score);
+          const bonusSum = grade.bonus_marks ?? 0;
+          const base = Math.round(((grade.score_before_late_penalty ?? grade.final_score) - bonusSum) * 100) / 100;
+          setScore(base);
+          setBonuses(bonusesFromQuestions(grade.questions));
           setFeedback(grade.final_feedback);
         })
         .catch(() => {
@@ -217,12 +239,50 @@ export function GradingReviewPage({
     try {
       const result = await submissionService.checkAnswers(submission.id);
       setAnswerCheck(result);
+      setSubmissions((current) =>
+        current.map((item) =>
+          item.id === submission.id && item.state !== "Published" ? { ...item, state: "Graded" } : item
+        )
+      );
       if (submission.state !== "Published") setScore(totalWithCorrections(result, corrections));
       if (!feedback.trim()) setFeedback(cleanAiFeedback(result.overall_feedback));
     } catch (error) {
       setAnswerCheckError(extractErrorMessage(error, "Could not check the answers."));
     } finally {
       setCheckingAnswers(false);
+    }
+  };
+
+  const openUploadedPdf = async () => {
+    if (!submission || pdfLoading) return;
+    setPdfLoading(true);
+    try {
+      const res = await submissionService.getPdfUrl(submission.id);
+      window.open(res.url, "_blank", "noopener,noreferrer");
+    } catch (error) {
+      toast(extractErrorMessage(error, "Original PDF is not available in storage."), "info");
+    } finally {
+      setPdfLoading(false);
+    }
+  };
+
+  const toggleSignalDismissal = async (
+    signalKey: "similarity" | "handwriting" | "ai_writing" | "ai_origin",
+    currentlyDismissed: boolean
+  ) => {
+    if (!submission || !integrityReport || dismissingSignal) return;
+    setDismissingSignal(signalKey);
+    try {
+      const updated = await submissionService.dismissIntegritySignal(submission.id, {
+        signal_key: signalKey,
+        dismissed: !currentlyDismissed,
+      });
+      setIntegrityReport((prev) => (prev ? { ...prev, dismissals: updated } : prev));
+      toast(!currentlyDismissed ? "Signal marked dismissed for this submission." : "Signal restored.", "success");
+    } catch (error) {
+      toast(extractErrorMessage(error, "Could not update signal dismissal."), "info");
+    } finally {
+      setDismissingSignal(null);
     }
   };
 
@@ -234,18 +294,23 @@ export function GradingReviewPage({
     setCorrectionError("");
   };
 
-  const persistCorrections = async (next: { question_number: number; teacher_marks: number; note: string }[]) => {
+  const persistCorrections = async (
+    next: { question_number: number; teacher_marks: number; note: string }[],
+    recheckUnapproved = false
+  ) => {
     if (!submission) return;
     setSavingCorrections(true);
     setCorrectionError("");
     try {
-      const saved = await submissionService.saveCorrections(submission.id, next);
+      const saved = await submissionService.saveCorrections(submission.id, next, recheckUnapproved);
       setCorrections(saved);
       setEditingQuestion(null);
       if (answerCheck && submission.state !== "Published") setScore(totalWithCorrections(answerCheck, saved));
       toast(
         next.length
-          ? "Correction saved. The AI will follow it when grading this question for other students."
+          ? recheckUnapproved
+            ? "Correction saved and applied to pending classmates' submissions."
+            : "Correction saved. The AI will follow it when grading this question for other students."
           : "Corrections removed."
       );
     } catch (error) {
@@ -261,10 +326,13 @@ export function GradingReviewPage({
       .map(({ question_number, teacher_marks, note }) => ({ question_number, teacher_marks, note }));
 
   const saveCorrection = (number: number) =>
-    void persistCorrections([
-      ...otherCorrections(number),
-      { question_number: number, teacher_marks: draftMarks, note: draftNote.trim() },
-    ]);
+    void persistCorrections(
+      [
+        ...otherCorrections(number),
+        { question_number: number, teacher_marks: draftMarks, note: draftNote.trim() },
+      ],
+      recheckClassmates
+    );
 
   const removeCorrection = (number: number) => void persistCorrections(otherCorrections(number));
 
@@ -425,21 +493,40 @@ export function GradingReviewPage({
             {submission.fileName && <Badge tone="ink">{submission.fileName}</Badge>}
           </div>
 
-          <div className="ocr-box">
+          <div
+            className="ocr-box"
+            style={
+              assignment?.questionMode === "programming"
+                ? { fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace", whiteSpace: "pre-wrap", fontSize: "12px" }
+                : undefined
+            }
+          >
             {submission.ocr.extractedText ||
               ocrText ||
               submission.answer ||
               ocrNotice ||
               "OCR text is not available yet. Open OCR review to inspect the service result."}
           </div>
-          <Button
-            variant="secondary"
-            size="sm"
-            style={{ marginTop: "10px" }}
-            onClick={() => navigate(`/app/ocr/${submission.id}`)}
-          >
-            Review OCR regions
-          </Button>
+          <div style={{ display: "flex", gap: "8px", flexWrap: "wrap", marginTop: "10px" }}>
+            <Button
+              variant="secondary"
+              size="sm"
+              onClick={() => navigate(`/app/ocr/${submission.id}`)}
+            >
+              Review OCR regions
+            </Button>
+            {submission.fileName && !submission.fileName.endsWith(".json") && (
+              <Button
+                variant="secondary"
+                size="sm"
+                disabled={pdfLoading}
+                onClick={() => void openUploadedPdf()}
+              >
+                <ExternalLink size={13} />
+                {pdfLoading ? "Opening PDF…" : "View Uploaded PDF"}
+              </Button>
+            )}
+          </div>
 
           {submission.ocr.expressions && submission.ocr.expressions.length > 0 && (
             <div style={{ marginTop: "14px" }}>
@@ -476,7 +563,25 @@ export function GradingReviewPage({
                   </p>
                   {integrityReport.copy_flag && (
                     <div className="copy-flag" role="alert">
-                      <strong>Possible copying</strong>
+                      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "8px" }}>
+                        <strong>
+                          Possible copying
+                          {integrityReport.dismissals?.similarity?.dismissed ? " (Dismissed by teacher)" : ""}
+                        </strong>
+                        <Button
+                          variant="secondary"
+                          size="sm"
+                          disabled={dismissingSignal === "similarity"}
+                          onClick={() =>
+                            void toggleSignalDismissal(
+                              "similarity",
+                              Boolean(integrityReport.dismissals?.similarity?.dismissed)
+                            )
+                          }
+                        >
+                          {integrityReport.dismissals?.similarity?.dismissed ? "Restore" : "Dismiss"}
+                        </Button>
+                      </div>
                       {(integrityReport.similar_submissions ?? [])
                         .filter((match) => match.likely_copy)
                         .map((match) => (
@@ -501,6 +606,98 @@ export function GradingReviewPage({
                   </p>
                   {integrityReport.notes.map((note, index) => <p key={`note-${index}`}>{note}</p>)}
                   <HandwritingCheck analysis={integrityReport.handwriting_analysis} />
+                  {integrityReport.handwriting_analysis.status === "possible_different_handwriting" && (
+                    <div style={{ marginTop: "6px" }}>
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        disabled={dismissingSignal === "handwriting"}
+                        onClick={() =>
+                          void toggleSignalDismissal(
+                            "handwriting",
+                            Boolean(integrityReport.dismissals?.handwriting?.dismissed)
+                          )
+                        }
+                      >
+                        {integrityReport.dismissals?.handwriting?.dismissed
+                          ? "Restore handwriting notice"
+                          : "Dismiss handwriting notice"}
+                      </Button>
+                    </div>
+                  )}
+                  {integrityReport.ai_writing_analysis && (
+                    <div className="integration-notice-card" style={{ marginTop: "10px" }}>
+                      <div className="integration-notice-content">
+                        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "8px" }}>
+                          <h4>
+                            AI writing style cue (teacher-only · {integrityReport.ai_writing_analysis.word_count} words)
+                            {integrityReport.dismissals?.ai_writing?.dismissed ? " · Dismissed" : ""}
+                          </h4>
+                          {integrityReport.ai_writing_analysis.status === "possible_ai_assisted" && (
+                            <Button
+                              variant="secondary"
+                              size="sm"
+                              disabled={dismissingSignal === "ai_writing"}
+                              onClick={() =>
+                                void toggleSignalDismissal(
+                                  "ai_writing",
+                                  Boolean(integrityReport.dismissals?.ai_writing?.dismissed)
+                                )
+                              }
+                            >
+                              {integrityReport.dismissals?.ai_writing?.dismissed ? "Restore" : "Dismiss"}
+                            </Button>
+                          )}
+                        </div>
+                        <p>{integrityReport.ai_writing_analysis.summary}</p>
+                        {integrityReport.ai_writing_analysis.signals.length > 0 && (
+                          <ul style={{ margin: "4px 0 6px 16px", fontSize: "12px" }}>
+                            {integrityReport.ai_writing_analysis.signals.map((sig, i) => (
+                              <li key={i}>{sig}</li>
+                            ))}
+                          </ul>
+                        )}
+                        <small style={{ color: "#5C6E61" }}>{integrityReport.ai_writing_analysis.limitations}</small>
+                      </div>
+                    </div>
+                  )}
+                  {integrityReport.pdf_origin_analysis && (
+                    <div className="integration-notice-card" style={{ marginTop: "10px" }}>
+                      <div className="integration-notice-content">
+                        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "8px" }}>
+                          <h4>
+                            PDF &amp; image origin check (teacher-only)
+                            {integrityReport.dismissals?.ai_origin?.dismissed ? " · Dismissed" : ""}
+                          </h4>
+                          {(integrityReport.pdf_origin_analysis.status === "possible_ai_generated" ||
+                            integrityReport.pdf_origin_analysis.status === "digital_text_pdf") && (
+                            <Button
+                              variant="secondary"
+                              size="sm"
+                              disabled={dismissingSignal === "ai_origin"}
+                              onClick={() =>
+                                void toggleSignalDismissal(
+                                  "ai_origin",
+                                  Boolean(integrityReport.dismissals?.ai_origin?.dismissed)
+                                )
+                              }
+                            >
+                              {integrityReport.dismissals?.ai_origin?.dismissed ? "Restore" : "Dismiss"}
+                            </Button>
+                          )}
+                        </div>
+                        <p>{integrityReport.pdf_origin_analysis.summary}</p>
+                        {integrityReport.pdf_origin_analysis.signals.length > 0 && (
+                          <ul style={{ margin: "4px 0 6px 16px", fontSize: "12px" }}>
+                            {integrityReport.pdf_origin_analysis.signals.map((sig, i) => (
+                              <li key={i}>{sig}</li>
+                            ))}
+                          </ul>
+                        )}
+                        <small style={{ color: "#5C6E61" }}>{integrityReport.pdf_origin_analysis.limitations}</small>
+                      </div>
+                    </div>
+                  )}
                   {integrityReport.evidence.map((evidence, index) => (
                     <div className="integration-notice-card" key={`${evidence.source_submission_id}-${index}`}>
                       <div className="integration-notice-content">
@@ -625,6 +822,14 @@ export function GradingReviewPage({
                             maxLength={2000}
                             placeholder="Where was the AI wrong? e.g. Lowercase 'nand' is the NAND gate, accept it. The AI will apply this when grading this question for other students."
                           />
+                          <label className="publish-solutions-toggle" style={{ marginTop: "6px", display: "flex", gap: "8px", alignItems: "center" }}>
+                            <input
+                              type="checkbox"
+                              checked={recheckClassmates}
+                              onChange={(e) => setRecheckClassmates(e.target.checked)}
+                            />
+                            Apply this correction &amp; re-check other unapproved submissions for this assignment
+                          </label>
                           <div className="answer-check-correction-actions">
                             <Button
                               size="sm"

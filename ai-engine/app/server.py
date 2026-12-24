@@ -39,7 +39,11 @@ from app.llm.gemini_client import (
     LLMResponseValidationError,
     LLMTimeoutError,
 )
-from app.schemas.assignment import AssignmentDraft, AssignmentGenerationRequest
+from app.schemas.assignment import (
+    AssignmentDraft,
+    AssignmentGenerationRequest,
+    QuestionPaperParseRequest,
+)
 
 logger = logging.getLogger("ai_engine.server")
 
@@ -112,6 +116,10 @@ class GradeSubmissionRequest(BaseModel):
     student_text: str = Field(max_length=200_000, description="OCR text of the entire submission")
     ocr_confidence: Optional[float] = Field(default=None, ge=0.0, le=1.0)
     questions: List[GradeQuestionInput] = Field(min_length=1, max_length=50)
+    syllabus_text: Optional[str] = Field(default=None, max_length=60_000)
+    rulebook_text: Optional[str] = Field(default=None, max_length=60_000)
+    question_mode: str = Field(default="standard")
+    programming_language: Optional[str] = Field(default=None, max_length=60)
 
 
 # The OCR transcript is not split per question (handwritten pages have no reliable question
@@ -378,6 +386,10 @@ def _to_grading_request(
         ocr_confidence=body.ocr_confidence,
         teacher_corrections=[_format_correction(c) for c in question.teacher_corrections],
         reference_images=list(question.reference_images),
+        syllabus_text=body.syllabus_text,
+        rulebook_text=body.rulebook_text,
+        question_mode=body.question_mode,
+        programming_language=body.programming_language,
     )
 
 
@@ -616,14 +628,9 @@ def search_materials(body: SearchMaterialsRequest) -> dict:
     }
 
 
-@app.post("/v1/assignments/generate", response_model=AssignmentDraft)
-def generate_assignment(request: GenerateAssignmentRequest) -> AssignmentDraft:
-    # Sync handler: FastAPI runs it in a worker thread, so slow Gemini calls don't block the loop.
-    generation_request = AssignmentGenerationRequest.model_validate(
-        request.model_dump(exclude={"course_materials"})
-    )
+def _call_assignment_generator(fn):
     try:
-        return get_generator().generate_assignment(generation_request, course_materials=request.course_materials)
+        return fn()
     except LLMConfigError as exc:
         logger.error("No LLM provider is configured: %s", exc)
         raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "AI generation is not configured.") from None
@@ -639,6 +646,23 @@ def generate_assignment(request: GenerateAssignmentRequest) -> AssignmentDraft:
     except (LLMAPIError, LLMError) as exc:
         logger.error("LLM request failed: %s", exc)
         raise HTTPException(status.HTTP_502_BAD_GATEWAY, "AI provider request failed.") from None
+
+
+@app.post("/v1/assignments/generate", response_model=AssignmentDraft)
+def generate_assignment(request: GenerateAssignmentRequest) -> AssignmentDraft:
+    # Sync handler: FastAPI runs it in a worker thread, so slow Gemini calls don't block the loop.
+    generation_request = AssignmentGenerationRequest.model_validate(
+        request.model_dump(exclude={"course_materials"})
+    )
+    return _call_assignment_generator(
+        lambda: get_generator().generate_assignment(generation_request, course_materials=request.course_materials)
+    )
+
+
+@app.post("/v1/assignments/parse-paper", response_model=AssignmentDraft)
+def parse_question_paper(request: QuestionPaperParseRequest) -> AssignmentDraft:
+    """Parse teacher-reviewed OCR text of a question paper into structured draft questions."""
+    return _call_assignment_generator(lambda: get_generator().parse_question_paper(request))
 
 
 @app.post("/v1/grading/grade-submission", response_model=GradingResult)

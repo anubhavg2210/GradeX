@@ -11,12 +11,11 @@ from __future__ import annotations
 from datetime import UTC, datetime
 import logging
 from typing import Optional, Protocol
-from urllib.parse import quote
 from uuid import UUID
 
 import httpx
 
-from app.core.config import settings
+from app.database.storage import StorageClientError, SupabaseStorageClient
 from app.database.supabase import get_user_supabase
 from app.schemas.attachment import AttachmentRecord
 
@@ -50,77 +49,36 @@ class AttachmentRepository(Protocol):
 
 class SupabaseAttachmentRepository:
     def __init__(self, transport: Optional[httpx.BaseTransport] = None) -> None:
-        self._transport = transport
+        self._storage = SupabaseStorageClient(transport=transport)
 
     # ---- Storage (REST, user's JWT) --------------------------------------------------------
 
-    def _storage(self, access_token: str) -> httpx.Client:
-        base = (settings.SUPABASE_URL or "").rstrip("/")
-        # SUPABASE_KEY is a SecretStr: unwrap it, httpx only accepts str/bytes header values.
-        key = settings.SUPABASE_KEY.get_secret_value().strip() if settings.SUPABASE_KEY else ""
-        if not base or not key:
-            raise AttachmentRepositoryError("Supabase is not configured")
-        return httpx.Client(
-            base_url=f"{base}/storage/v1",
-            headers={"apikey": key, "Authorization": f"Bearer {access_token}"},
-            timeout=60.0,
-            transport=self._transport,
-        )
-
-    @staticmethod
-    def _check(response: httpx.Response, action: str) -> None:
-        if response.status_code >= 400:
-            logger.error("Storage %s failed (%s): %s", action, response.status_code, response.text[:200])
-            raise AttachmentRepositoryError(f"Storage {action} failed ({response.status_code})")
-
     def upload_file(self, path: str, data: bytes, content_type: str, *, access_token: str) -> None:
         try:
-            with self._storage(access_token) as client:
-                response = client.post(
-                    f"/object/{BUCKET}/{quote(path)}",
-                    content=data,
-                    headers={"Content-Type": content_type, "x-upsert": "false"},
-                )
-        except httpx.HTTPError as exc:
-            raise AttachmentRepositoryError("Storage upload failed") from exc
-        self._check(response, "upload")
+            self._storage.upload_file(BUCKET, path, data, content_type, access_token=access_token)
+        except StorageClientError as exc:
+            raise AttachmentRepositoryError(str(exc)) from exc
 
     def delete_file(self, path: str, *, access_token: str) -> None:
         try:
-            with self._storage(access_token) as client:
-                response = client.request("DELETE", f"/object/{BUCKET}", json={"prefixes": [path]})
-        except httpx.HTTPError as exc:
-            raise AttachmentRepositoryError("Storage delete failed") from exc
-        self._check(response, "delete")
+            self._storage.delete_file(BUCKET, path, access_token=access_token)
+        except StorageClientError as exc:
+            raise AttachmentRepositoryError(str(exc)) from exc
 
     def signed_urls(self, paths: list[str], *, access_token: str) -> dict[str, str]:
         """path -> absolute signed URL (only for files the caller may read; others are omitted)."""
-        if not paths:
-            return {}
         try:
-            with self._storage(access_token) as client:
-                response = client.post(
-                    f"/object/sign/{BUCKET}", json={"expiresIn": SIGNED_URL_SECONDS, "paths": paths}
-                )
-        except httpx.HTTPError as exc:
-            raise AttachmentRepositoryError("Storage signing failed") from exc
-        self._check(response, "sign")
-        base = f"{(settings.SUPABASE_URL or '').rstrip('/')}/storage/v1"
-        urls = {}
-        for item in response.json() or []:
-            signed = item.get("signedURL") or item.get("signedUrl")
-            if item.get("path") and signed and not item.get("error"):
-                urls[item["path"]] = signed if signed.startswith("http") else f"{base}{signed}"
-        return urls
+            return self._storage.signed_urls(
+                BUCKET, paths, access_token=access_token, expires_in=SIGNED_URL_SECONDS
+            )
+        except StorageClientError as exc:
+            raise AttachmentRepositoryError(str(exc)) from exc
 
     def download_file(self, path: str, *, access_token: str) -> bytes:
         try:
-            with self._storage(access_token) as client:
-                response = client.get(f"/object/authenticated/{BUCKET}/{quote(path)}")
-        except httpx.HTTPError as exc:
-            raise AttachmentRepositoryError("Storage download failed") from exc
-        self._check(response, "download")
-        return response.content
+            return self._storage.download_file(BUCKET, path, access_token=access_token)
+        except StorageClientError as exc:
+            raise AttachmentRepositoryError(str(exc)) from exc
 
     # ---- Rows (PostgREST, user's JWT) -------------------------------------------------------
 

@@ -480,3 +480,31 @@ def test_supabase_adapter_mock_client():
         },
     )
 
+
+def test_reindex_same_material_id_purges_orphan_chunks(tmp_path):
+    from app.rag.course_index import CourseMaterialIndex
+
+    class TinyEmbedder:
+        model_name = "tiny"
+
+        def generate_embeddings(self, texts):
+            return [[float(len(t)), 1.0] for t in texts]
+
+        def generate_embedding(self, text):
+            return [float(len(text)), 1.0]
+
+    index = CourseMaterialIndex(root=tmp_path, embedder=TinyEmbedder())
+    first = index.index_material(
+        "c1", "notes.txt", [{"page_number": 1, "text": "Original obsolete lecture text about arrays. " * 4}], material_id="mat-1"
+    )
+    assert first["chunks_indexed"] >= 1
+    second = index.index_material(
+        "c1", "notes.txt", [{"page_number": 1, "text": "Replacement lecture content about graphs. " * 4}], material_id="mat-1"
+    )
+    assert second["chunks_indexed"] >= 1
+    assert index.store.chunk_count("c1") == second["chunks_indexed"]
+    hits = index.retrieve("c1", "obsolete", top_k=10, similarity_threshold=0.0)
+    stored_texts = " ".join(c.text for c in hits)
+    assert "obsolete" not in stored_texts
+    assert "graphs" in stored_texts
+

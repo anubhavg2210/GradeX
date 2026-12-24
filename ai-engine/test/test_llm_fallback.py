@@ -49,20 +49,21 @@ class _Out(BaseModel):
 
 def _settings(**overrides) -> Settings:
     base = Settings(
-        gemini_api_key=None, openrouter_api_key=None,
-        gemini_fallback_models=[], openrouter_fallback_models=[], llm_provider_order=["openrouter", "gemini"],
+        groq_api_key=None, gemini_api_key=None, openrouter_api_key=None,
+        groq_fallback_models=[], gemini_fallback_models=[], openrouter_fallback_models=[],
+        llm_provider_order=["groq", "openrouter", "gemini"],
         llm_retries_per_provider=0, max_retries=0,
     )
     return replace(base, **overrides)
 
 
-def _entry(name: str, side_effect=None, return_value=None) -> ProviderEntry:
+def _entry(name: str, side_effect=None, return_value=None, supports_images: bool = True) -> ProviderEntry:
     client = MagicMock()
     client.generate_structured.side_effect = side_effect
     client.generate_structured.return_value = return_value
     client.generate_text.side_effect = side_effect
     client.generate_text.return_value = return_value
-    return ProviderEntry(name, f"{name}-model", client)
+    return ProviderEntry(name, f"{name}-model", client, supports_images=supports_images)
 
 
 # ---------------------------------------------------------------------------
@@ -184,6 +185,60 @@ def test_build_providers_skips_providers_without_key():
 def test_unknown_provider_in_order_is_ignored():
     settings = _settings(gemini_api_key="g", gemini_model="gemini-2.5-flash", llm_provider_order=["ollama", "gemini"])
     assert [p.label for p in build_providers(settings)] == ["gemini:gemini-2.5-flash"]
+
+
+def test_default_order_is_groq_then_openrouter_then_gemini():
+    settings = _settings(
+        groq_api_key="gq",
+        groq_model="openai/gpt-oss-120b",
+        groq_fallback_models=["openai/gpt-oss-20b", "qwen/qwen3.8-27b", "openai/gpt-oss-120b"],
+        openrouter_api_key="or",
+        openrouter_model="google/gemma-4-31b-it:free",
+        gemini_api_key="gm",
+        gemini_model="gemini-2.5-flash",
+    )
+    providers = build_providers(settings)
+    assert [p.label for p in providers] == [
+        "groq:openai/gpt-oss-120b",
+        "groq:openai/gpt-oss-20b",
+        "groq:qwen/qwen3.8-27b",
+        "openrouter:google/gemma-4-31b-it:free",
+        "gemini:gemini-2.5-flash",
+    ]
+    assert providers[0].supports_images is False
+    assert providers[1].supports_images is False
+    assert providers[2].supports_images is True
+    assert providers[3].supports_images is True
+    assert providers[4].supports_images is True
+    assert providers[0].client is providers[1].client
+    assert providers[0].client._extra_body == {"reasoning_effort": "low", "include_reasoning": False}
+
+
+def test_groq_failover_chain_goes_groq_to_openrouter_to_gemini():
+    expected = _Out(answer="ok", score=1.0)
+    groq = _entry("groq", side_effect=LLMRateLimitError("groq 429"), supports_images=False)
+    openrouter = _entry("openrouter", side_effect=LLMTimeoutError("or timeout"))
+    gemini = _entry("gemini", return_value=expected)
+
+    client = FallbackLLMClient([groq, openrouter, gemini], settings=_settings())
+    assert client.generate_structured("grade this", _Out) == expected
+    groq.client.generate_structured.assert_called_once()
+    openrouter.client.generate_structured.assert_called_once()
+    gemini.client.generate_structured.assert_called_once()
+
+
+def test_image_calls_skip_groq_text_only_and_fall_through_to_openrouter_then_gemini():
+    expected = _Out(answer="graph ok", score=5.0)
+    groq = _entry("groq", return_value=expected, supports_images=False)
+    openrouter = _entry("openrouter", side_effect=LLMAPIError("router down", status_code=503))
+    gemini = _entry("gemini", return_value=expected)
+
+    client = FallbackLLMClient([groq, openrouter, gemini], settings=_settings())
+    res = client.generate_structured("describe figure", _Out, images=[("image/png", b"png")])
+    assert res == expected
+    groq.client.generate_structured.assert_not_called()
+    openrouter.client.generate_structured.assert_called_once()
+    gemini.client.generate_structured.assert_called_once()
 
 
 # ---------------------------------------------------------------------------

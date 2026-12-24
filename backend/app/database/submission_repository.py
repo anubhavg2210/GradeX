@@ -24,6 +24,7 @@ from uuid import UUID, uuid4
 
 from pydantic import BaseModel, ConfigDict
 
+from app.database.storage import StorageClientError, SupabaseStorageClient
 from app.database.supabase import get_user_supabase
 from app.services.submission_service import (
     SubmissionIntegrationNotConfiguredError,
@@ -199,6 +200,11 @@ class OCRJobRecord(BaseModel):
 class SupabaseSubmissionRepository:
     """Supabase-backed submission repository operating under caller's JWT/RLS context."""
 
+    BUCKET = "student-submissions"
+
+    def __init__(self, transport: Any = None) -> None:
+        self._storage = SupabaseStorageClient(transport=transport)
+
     @staticmethod
     def _client(access_token: str):
         try:
@@ -237,6 +243,7 @@ class SupabaseSubmissionRepository:
             late_penalty_percent=_optional_float(row.get("late_penalty_percent")),
             late_decision_note=row.get("late_decision_note"),
             late_decided_at=row.get("late_decided_at"),
+            pdf_path=row.get("pdf_path"),
         )
 
     @staticmethod
@@ -623,3 +630,182 @@ class SupabaseSubmissionRepository:
         except Exception as exc:
             logger.exception("Failed to verify submission assignment link: %s", exc)
             return False
+
+    def upload_pdf(self, path: str, data: bytes, *, access_token: str) -> None:
+        if not SupabaseStorageClient.is_configured():
+            raise SubmissionIntegrationNotConfiguredError("Supabase is not configured")
+        try:
+            self._storage.upload_file(self.BUCKET, path, data, "application/pdf", access_token=access_token)
+        except StorageClientError as exc:
+            raise SubmissionRepositoryError(str(exc)) from exc
+
+    def set_pdf_path(self, submission_id: UUID, pdf_path: str, *, access_token: str) -> None:
+        client = self._client(access_token)
+        try:
+            client.table("submissions").update(
+                {"pdf_path": pdf_path, "updated_at": datetime.now(UTC).isoformat()}
+            ).eq("id", str(submission_id)).execute()
+        except Exception as exc:
+            logger.exception("Failed to update submissions.pdf_path: %s", exc)
+            raise _storage_error(exc, "Failed to save PDF storage path") from exc
+
+    def get_pdf_signed_url(self, pdf_path: str, *, access_token: str) -> Optional[str]:
+        if not SupabaseStorageClient.is_configured():
+            raise SubmissionIntegrationNotConfiguredError("Supabase is not configured")
+        try:
+            return self._storage.signed_url(self.BUCKET, pdf_path, access_token=access_token)
+        except StorageClientError as exc:
+            raise SubmissionRepositoryError(str(exc)) from exc
+
+    def save_ocr_corrections(
+        self, submission_id: UUID, corrections: Dict[str, Any], *, access_token: str
+    ) -> Dict[str, Any]:
+        """Persist teacher OCR corrections inside ocr_jobs.processing_metadata without altering DB schema."""
+        client = self._client(access_token)
+        now_str = datetime.now(UTC).isoformat()
+        try:
+            resp = (
+                client.table("ocr_jobs")
+                .select("id, processing_metadata")
+                .eq("submission_id", str(submission_id))
+                .execute()
+            )
+            rows = resp.data or []
+            if not rows:
+                raise SubmissionRepositoryError("No OCR job row found for this submission")
+            existing_meta = rows[0].get("processing_metadata")
+            merged = dict(existing_meta) if isinstance(existing_meta, dict) else {}
+            merged["teacher_ocr_corrections"] = corrections
+            client.table("ocr_jobs").update(
+                {"processing_metadata": merged, "updated_at": now_str}
+            ).eq("submission_id", str(submission_id)).execute()
+            return corrections
+        except SubmissionRepositoryError:
+            raise
+        except Exception as exc:
+            logger.exception("Failed to save teacher OCR corrections: %s", exc)
+            raise _storage_error(exc, "Failed to save OCR corrections") from exc
+
+    def get_ocr_corrections(self, submission_id: UUID, *, access_token: str) -> Optional[Dict[str, Any]]:
+        """Retrieve teacher OCR corrections from ocr_jobs.processing_metadata, if any."""
+        client = self._client(access_token)
+        try:
+            resp = (
+                client.table("ocr_jobs")
+                .select("processing_metadata")
+                .eq("submission_id", str(submission_id))
+                .execute()
+            )
+            rows = resp.data or []
+            if not rows:
+                return None
+            meta = rows[0].get("processing_metadata")
+            if isinstance(meta, dict):
+                corr = meta.get("teacher_ocr_corrections")
+                return corr if isinstance(corr, dict) else None
+            return None
+        except Exception as exc:
+            logger.exception("Failed to read teacher OCR corrections: %s", exc)
+            return None
+
+    def save_pdf_forensics(
+        self, submission_id: UUID, forensics: Dict[str, Any], *, access_token: str
+    ) -> None:
+        """Persist PDF origin metadata once at upload time on ocr_jobs.processing_metadata."""
+        client = self._client(access_token)
+        now_str = datetime.now(UTC).isoformat()
+        try:
+            resp = (
+                client.table("ocr_jobs")
+                .select("id, processing_metadata")
+                .eq("submission_id", str(submission_id))
+                .execute()
+            )
+            rows = resp.data or []
+            if not rows:
+                return
+            meta = rows[0].get("processing_metadata")
+            merged = dict(meta) if isinstance(meta, dict) else {}
+            merged["pdf_forensics"] = forensics
+            client.table("ocr_jobs").update(
+                {"processing_metadata": merged, "updated_at": now_str}
+            ).eq("submission_id", str(submission_id)).execute()
+        except Exception as exc:
+            logger.debug("Could not store pdf_forensics metadata: %s", exc)
+
+    def get_pdf_forensics(self, submission_id: UUID, *, access_token: str) -> Optional[Dict[str, Any]]:
+        client = self._client(access_token)
+        try:
+            resp = (
+                client.table("ocr_jobs")
+                .select("processing_metadata")
+                .eq("submission_id", str(submission_id))
+                .execute()
+            )
+            rows = resp.data or []
+            if not rows:
+                return None
+            meta = rows[0].get("processing_metadata")
+            if isinstance(meta, dict) and isinstance(meta.get("pdf_forensics"), dict):
+                return meta["pdf_forensics"]
+            return None
+        except Exception as exc:
+            logger.debug("Could not read pdf_forensics metadata: %s", exc)
+            return None
+
+    def save_integrity_dismissal(
+        self,
+        submission_id: UUID,
+        signal_key: str,
+        dismissed: bool,
+        note: Optional[str],
+        *,
+        teacher_id: UUID,
+        access_token: str,
+    ) -> Dict[str, Any]:
+        client = self._client(access_token)
+        now_str = datetime.now(UTC).isoformat()
+        try:
+            resp = (
+                client.table("submissions")
+                .select("integrity_dismissals")
+                .eq("id", str(submission_id))
+                .execute()
+            )
+            rows = resp.data or []
+            current = (
+                dict(rows[0].get("integrity_dismissals") or {})
+                if rows and isinstance(rows[0].get("integrity_dismissals"), dict)
+                else {}
+            )
+            current[signal_key] = {
+                "signal_key": signal_key,
+                "dismissed": dismissed,
+                "note": (note.strip() if note else None),
+                "teacher_id": str(teacher_id),
+                "updated_at": now_str,
+            }
+            client.table("submissions").update(
+                {"integrity_dismissals": current, "updated_at": now_str}
+            ).eq("id", str(submission_id)).execute()
+            return current
+        except Exception as exc:
+            logger.exception("Failed to save integrity dismissal: %s", exc)
+            raise _storage_error(exc, "Failed to save integrity dismissal") from exc
+
+    def get_integrity_dismissals(self, submission_id: UUID, *, access_token: str) -> Dict[str, Any]:
+        client = self._client(access_token)
+        try:
+            resp = (
+                client.table("submissions")
+                .select("integrity_dismissals")
+                .eq("id", str(submission_id))
+                .execute()
+            )
+            rows = resp.data or []
+            if rows and isinstance(rows[0].get("integrity_dismissals"), dict):
+                return rows[0]["integrity_dismissals"]
+            return {}
+        except Exception as exc:
+            logger.debug("Could not read integrity dismissals: %s", exc)
+            return {}

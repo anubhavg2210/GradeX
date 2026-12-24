@@ -95,3 +95,37 @@ def test_health_reports_configuration(client):
     assert set(response.json()) == {"status", "gemini_configured", "model", "providers", "rag"}
     assert response.json()["rag"]["persistent"] is True
     assert isinstance(response.json()["providers"], list)
+
+
+def test_parse_paper_forwards_to_generator(client, monkeypatch):
+    class FakePaperGenerator(FakeGenerator):
+        def __init__(self):
+            super().__init__(None)
+
+        def parse_question_paper(self, req):
+            self.seen_paper = req
+            return AssignmentDraft(
+                assignment_id="asgn_paper",
+                course_id=req.course_id,
+                topic=req.title or "Paper",
+                title="Sanchi Stupa Paper",
+                total_marks=req.total_marks or 10.0,
+                questions=[
+                    QuestionDraft(
+                        question_id="q_1",
+                        question_type=QuestionType.SUBJECTIVE,
+                        question_text="Explain the Buddhist architecture of Sanchi Stupa.",
+                        marks=5.0,
+                        difficulty=DifficultyLevel.MEDIUM,
+                    )
+                ],
+            )
+
+    fake = FakePaperGenerator()
+    monkeypatch.setattr(server, "get_generator", lambda: fake)
+    resp = client.post(
+        "/v1/assignments/parse-paper",
+        json={"paper_text": "1. Explain the Buddhist architecture of Sanchi Stupa [5 marks].", "total_marks": 10},
+    )
+    assert resp.status_code == 200
+    assert fake.seen_paper.paper_text.startswith("1. Explain")

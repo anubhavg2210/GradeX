@@ -161,6 +161,8 @@ class GeminiClient:
         for attempt in range(retries + 1):
             try:
                 return call_fn()
+            except LLMConfigError:
+                raise
             except Exception as exc:
                 last_exception = exc
 

@@ -31,6 +31,10 @@ export function releaseAutoCheck(id: string) {
   claimed.delete(id);
 }
 
+export function clearClaimedChecks(): void {
+  claimed.clear();
+}
+
 const NEW_UPLOADS_REFRESH_MS = 120_000;
 /** After the AI is rate limited or unavailable, stop trying for a while instead of burning quota. */
 const PAUSE_MS = 10 * 60_000;

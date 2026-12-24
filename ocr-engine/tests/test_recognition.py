@@ -536,3 +536,27 @@ def test_mixed_page_genuine_inference_mocked(mixed_assignment_page: Path, monkey
     assert "\n" in result.full_text
 
     ModelManager.reset_instance()
+
+
+def test_vision_llm_parses_code_blocks_and_preserves_lines():
+    from app.recognition.vision_llm import parse_page_response
+
+    payload = {
+        "languages": ["en"],
+        "blocks": [
+            {
+                "type": "code",
+                "content": "Def bfs(graph, start):\nQueue = [start]\nFor Node in Queue:\n  Print(Node)",
+                "handwritten": True,
+                "language": "en",
+                "uncertain": False,
+                "box_2d": [100, 50, 500, 900],
+            }
+        ],
+    }
+    blocks, langs = parse_page_response(payload, 1000, 1000)
+    assert len(blocks) == 1
+    assert blocks[0].kind == "code"
+    assert blocks[0].handwritten is True
+    assert blocks[0].content.splitlines()[0] == "Def bfs(graph, start):"
+    assert len(blocks[0].content.splitlines()) == 4

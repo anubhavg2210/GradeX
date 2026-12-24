@@ -321,8 +321,8 @@ def _recognize_page_with_vision(
             metadata["figure_description"] = vb.content
 
         text = _vision_block_text(vb)
-        # Tables keep their line structure; other blocks get the standard whitespace-only normalization.
-        clean_text = text.strip() if vb.kind == "table" else TextNormalizer.normalize_block_text(text)
+        # Tables and code keep their line structure; other blocks get whitespace normalization.
+        clean_text = text.strip() if vb.kind in ("table", "code") else TextNormalizer.normalize_block_text(text)
 
         text_blocks.append(
             TextBlock(

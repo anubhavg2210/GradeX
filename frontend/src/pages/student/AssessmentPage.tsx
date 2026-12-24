@@ -1,14 +1,15 @@
 import { useState, type Dispatch, type SetStateAction } from "react";
 import { useNavigate, useParams } from "react-router-dom";
-import { ArrowLeft, ChevronLeft, ChevronRight } from "lucide-react";
+import { ArrowLeft, CheckCircle2, ChevronLeft, ChevronRight } from "lucide-react";
 import { useAppState } from "../../App";
 import { QuestionFileGallery, useAssignmentFiles } from "../../components/assignments/QuestionFiles";
 import { Button, Panel, useToast } from "../../components/ui";
-import { IntegrationNotice } from "../../components/common/IntegrationNotice";
+import { extractErrorMessage, submissionService } from "../../services/api";
 import type { Submission } from "../../types/models";
 
 export function AssessmentPage({
   submissions: studentRows,
+  setSubmissions,
 }: {
   submissions: Submission[];
   setSubmissions: Dispatch<SetStateAction<Submission[]>>;
@@ -22,7 +23,8 @@ export function AssessmentPage({
   const existing = studentRows.find((item) => item.studentId === user?.id && item.assignmentId === assignmentId);
   const [index, setIndex] = useState(0);
   const [answers, setAnswers] = useState<Record<string, number>>({});
-  const submitted = false;
+  const [submitting, setSubmitting] = useState(false);
+  const [submitted, setSubmitted] = useState(false);
 
   if (!assignment) {
     return (
@@ -37,10 +39,35 @@ export function AssessmentPage({
 
   const questions = assignment.questions;
   const current = questions[index];
+  const answeredCount = questions.filter((q) => answers[q.id] !== undefined).length;
+  const locked = submitted || Boolean(existing && existing.state === "Published");
 
-  const submitAssessment = () => {
-    if (existing || !user) return;
-    toast("MCQ answer submission is not connected to the backend yet.", "info");
+  const submitAssessment = async () => {
+    if (!user || submitting || locked) return;
+    const firstMissing = questions.findIndex((q) => answers[q.id] === undefined);
+    if (firstMissing >= 0) {
+      setIndex(firstMissing);
+      toast(`Please select an option for Question ${firstMissing + 1} before submitting.`, "info");
+      return;
+    }
+    setSubmitting(true);
+    try {
+      const payload = questions.map((q, qIdx) => {
+        const optIdx = answers[q.id];
+        return {
+          question_position: qIdx + 1,
+          selected_option_id: q.optionIds?.[optIdx] ?? String.fromCharCode(65 + optIdx),
+        };
+      });
+      const created = await submissionService.submitMcq(assignment.id, payload);
+      setSubmissions((curr) => [...curr.filter((item) => item.id !== created.id), created]);
+      setSubmitted(true);
+      toast("MCQ answers submitted for review.", "success");
+    } catch (error) {
+      toast(extractErrorMessage(error, "Could not submit your MCQ answers."), "info");
+    } finally {
+      setSubmitting(false);
+    }
   };
 
   return (
@@ -63,14 +90,29 @@ export function AssessmentPage({
 
       <div className="assessment-layout">
         <Panel className="assessment-card">
-          {
-            <IntegrationNotice
-              title="MCQ submission is unavailable"
-              description="The backend currently accepts PDF submissions only. Your selected answers will not be saved or submitted."
-              endpoint="No MCQ answer-submission endpoint is currently available"
-              tone="warning"
-            />
-          }
+          {(submitted || existing) && (
+            <div
+              style={{
+                display: "flex",
+                alignItems: "center",
+                gap: "8px",
+                padding: "10px 14px",
+                borderRadius: "10px",
+                background: "#EEF7EE",
+                color: "#173D2B",
+                marginBottom: "1rem",
+                fontSize: "13px",
+                fontWeight: 500,
+              }}
+            >
+              <CheckCircle2 size={16} />
+              <span>
+                {existing?.state === "Published"
+                  ? "This assessment has already been graded and published."
+                  : "Your answers have been submitted. Resubmitting before review updates your responses."}
+              </span>
+            </div>
+          )}
           {current ? (
             <div>
               <div className="question-prompt" style={{ marginBottom: "1.5rem" }}>
@@ -127,10 +169,16 @@ export function AssessmentPage({
                   </Button>
                 ) : (
                   <Button
-                    disabled={submitted || Boolean(existing)}
-                    onClick={submitAssessment}
+                    disabled={submitting || locked || answeredCount < questions.length}
+                    onClick={() => void submitAssessment()}
                   >
-                    {submitted || existing ? "Submitted" : "Submission unavailable"}
+                    {submitting
+                      ? "Submitting…"
+                      : submitted
+                      ? "Submitted"
+                      : existing
+                      ? "Resubmit answers"
+                      : "Submit answers"}
                   </Button>
                 )}
               </div>
