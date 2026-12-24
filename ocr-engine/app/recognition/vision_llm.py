@@ -528,9 +528,15 @@ class OpenAIVisionClient:
                 raise VisionLLMError(f"Vision HTTP {resp.status_code} ({self.provider}:{model}): {resp.text[:300]}")
             try:
                 data = resp.json()
-                raw_text = str(data["choices"][0]["message"]["content"] or "")
+                choice = data["choices"][0]
+                finish_reason = choice.get("finish_reason")
+                raw_text = str(choice["message"]["content"] or "")
             except (ValueError, KeyError, IndexError, TypeError) as e:
                 raise VisionLLMError(f"Vision API returned unexpected payload ({self.provider}): {e}") from e
+            if finish_reason not in (None, "stop", "STOP"):
+                raise VisionLLMError(
+                    f"Vision response incomplete ({self.provider}:{model}, finish_reason={finish_reason})"
+                )
             if not raw_text.strip():
                 raise VisionLLMError(f"Vision API returned empty content ({self.provider}:{model})")
             break

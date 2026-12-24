@@ -356,3 +356,18 @@ def test_rubric_generator_topic_only_prompt():
     assert prompts.NO_COURSE_MATERIAL not in kwargs["prompt"]
     # A zero-mark criterion from the LLM is repaired, and marks still total max_marks.
     assert rubric.total_marks == 4.0 and sum(c.max_marks for c in rubric.criteria) == 4.0
+
+
+def test_parse_question_paper_uses_real_prompt_constants():
+    from app.schemas.assignment import QuestionPaperParseRequest
+
+    generator, client, _ = _generator_with_mocks()
+    req = QuestionPaperParseRequest(
+        course_id="c1",
+        paper_text="Q.1 Define Ecosystem. (5 Marks)\nQ.2 Define Sustainable Development. (5 Marks)",
+        total_marks=10.0,
+    )
+    draft = generator.parse_question_paper(req)
+    assert len(draft.questions) == 1
+    kwargs = client.generate_structured.call_args.kwargs
+    assert kwargs["system_instruction"] == prompts.SYSTEM_ASSIGNMENT_GENERATOR_TOPIC_ONLY

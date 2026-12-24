@@ -165,7 +165,7 @@ class ModelManager:
                         base_url=self.config.vision_groq_base_url,
                         timeout_seconds=self.config.vision_timeout_seconds,
                         max_image_side=self.config.vision_max_image_side,
-                        extra_body={"reasoning_effort": "low", "include_reasoning": False},
+                        extra_body={"reasoning_effort": "none"},
                     )
                 )
             elif provider == "openrouter" and _has_key(self.config.vision_openrouter_api_key):

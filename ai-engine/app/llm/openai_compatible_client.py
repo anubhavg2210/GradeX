@@ -140,9 +140,16 @@ class OpenAICompatibleClient:
             )
 
         try:
-            content = self._extract_content(response.json())
+            data = response.json()
+            finish_reason = data["choices"][0].get("finish_reason")
+            content = self._extract_content(data)
         except (ValueError, KeyError, IndexError, TypeError) as exc:
             raise LLMAPIError(f"{self.provider} returned an unexpected response shape", raw_error=exc) from exc
+        if finish_reason not in (None, "stop", "STOP"):
+            raise LLMAPIError(
+                f"{self.provider} returned an incomplete response (finish_reason={finish_reason})",
+                status_code=502,
+            )
         if not content:
             raise LLMAPIError(f"{self.provider} returned an empty completion")
         return content

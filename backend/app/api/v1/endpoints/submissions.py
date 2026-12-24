@@ -198,7 +198,18 @@ async def submit_assignment(
             file_bytes=content,
             access_token=token,
         )
-        result = await service.get_submission_status(student, record.id, access_token=token)
+        result = SubmissionOCRStatusResponse(
+            submission_id=record.id,
+            assignment_id=record.assignment_id,
+            student_id=record.student_id,
+            status=record.status,
+            ocr_job_id=record.ocr_job_id,
+            ocr_stage="queued",
+            ocr_progress=0,
+            created_at=record.created_at,
+            updated_at=record.updated_at,
+            **late_fields(record),
+        )
     except Exception as exc:
         _handle_error(exc)
     background.add_task(

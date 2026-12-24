@@ -25,7 +25,7 @@ import numpy as np
 
 logger = logging.getLogger(__name__)
 
-ANALYSIS_VERSION = "hw-consistency-1"
+ANALYSIS_VERSION = "hw-consistency-2"
 METHOD = "within-submission style comparison (unvalidated heuristic)"
 # A segment is flagged only if BOTH its composite effect size >= DEFAULT_THRESHOLD and a permutation test
 # (shuffling which lines belong to the segment) gives p < P_VALUE_ALPHA. Rough calibration on two real
@@ -142,6 +142,15 @@ def _normalized(text: str) -> str:
     return re.sub(r"[^a-z0-9]", "", text.lower())
 
 
+def _remove_ruled_lines(ink: np.ndarray, width: int) -> np.ndarray:
+    """Subtract long horizontal notebook ruled lines so multi-line blocks still split cleanly."""
+    if width < 80:
+        return ink
+    h_kern = cv2.getStructuringElement(cv2.MORPH_RECT, (max(40, width // 4), 1))
+    ruled = cv2.morphologyEx(ink, cv2.MORPH_OPEN, h_kern)
+    return cv2.subtract(ink, ruled)
+
+
 def _slice_paragraph_lines(
     crop_bgr: np.ndarray,
     bbox: Tuple[int, int, int, int],
@@ -157,10 +166,12 @@ def _slice_paragraph_lines(
 
     gray = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2GRAY) if crop_bgr.ndim == 3 else crop_bgr
     _, ink = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
-    # Connect characters horizontally along each line so word spaces don't break a line,
-    # and bridge tiny vertical gaps (e.g. i-dots) within a line.
-    horiz = cv2.dilate(ink, np.ones((1, max(15, min(41, w // 12))), np.uint8))
-    row_has_ink = (horiz > 0).sum(axis=1) >= max(3, int(0.015 * w))
+    clean_ink = _remove_ruled_lines(ink, w)
+    # Use smoothed row density after removing notebook lines so ascenders/descenders don't glue lines.
+    row_sums = (clean_ink > 0).sum(axis=1).astype(float)
+    smooth = np.convolve(row_sums, np.ones(3) / 3.0, mode="same")
+    peak = float(np.percentile(smooth, 90))
+    row_has_ink = smooth >= max(3.0, 0.18 * peak, 0.005 * w)
 
     # Find contiguous active y-intervals and merge narrow vertical gaps (<= 6 px).
     raw_bands: List[Tuple[int, int]] = []
@@ -216,20 +227,29 @@ def collect_lines(pages: Sequence[Dict[str, Any]]) -> List[LineSample]:
     repeated = {key for key, numbers in seen_on.items() if len(numbers) >= 2}
 
     samples: List[LineSample] = []
+    pending_marker: Optional[str] = None
     for page in pages:
         image = page["image"]
         for block in page["blocks"]:
             if block.get("type") == "printed" or block.get("handwritten") is False:
                 continue
             text = block.get("text", "") or ""
-            if not _is_prose(text) or _normalized(text) in repeated:
+            if not _is_prose(text):
+                # Standalone margin question numbers ("1.", "Q.2") belong to the following answer block.
+                m = _PREFIXED_MARKER.match(text) or _BARE_NUMBER_MARKER.match(text)
+                if m:
+                    pending_marker = f"Q{m.group(1)}. "
+                continue
+            if _normalized(text) in repeated:
                 continue
             x1, y1, x2, y2 = (int(v) for v in block["bbox"])
             crop = image[max(0, y1):max(0, y2), max(0, x1):max(0, x2)]
             for slice_bbox, slice_text, slice_crop in _slice_paragraph_lines(crop, (x1, y1, x2, y2), text):
                 features = line_features(slice_crop)
                 if features is not None:
-                    samples.append(LineSample(page["page_number"], slice_bbox, slice_text, features, slice_crop))
+                    label_text = f"{pending_marker}{slice_text}" if pending_marker else slice_text
+                    pending_marker = None
+                    samples.append(LineSample(page["page_number"], slice_bbox, label_text, features, slice_crop))
     return samples
 
 
