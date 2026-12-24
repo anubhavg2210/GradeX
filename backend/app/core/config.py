@@ -2,10 +2,32 @@ from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
+def _parse_origins(raw: str) -> list[str]:
+    """Parse comma-separated CORS origins, stripping whitespace and trailing slashes."""
+    origins: list[str] = []
+    for item in (raw or "").split(","):
+        origin = item.strip().rstrip("/")
+        if origin and origin != "*" and origin not in origins:
+            origins.append(origin)
+    return origins
+
+
 class Settings(BaseSettings):
     APP_NAME: str = "GradeX API"
     APP_VERSION: str = "1.0.0"
     DEBUG: bool = True
+
+    # Explicit browser origins permitted by CORSMiddleware (comma-separated in CORS_ORIGINS env var).
+    # Wildcard '*' is intentionally excluded so explicit origin policies stay strict.
+    CORS_ORIGINS: str = (
+        "https://gradex-ebon.vercel.app,"
+        "http://localhost:5173,"
+        "http://127.0.0.1:5173"
+    )
+
+    @property
+    def cors_origins(self) -> list[str]:
+        return _parse_origins(self.CORS_ORIGINS)
         # Supabase connection
     SUPABASE_URL: str | None = None
     SUPABASE_KEY: SecretStr | None = None
@@ -26,8 +48,8 @@ class Settings(BaseSettings):
 
     # Module 5 (OCR Engine Integration): Microservice configuration
     OCR_SERVICE_URL: str = "http://127.0.0.1:8001"
-    OCR_CONNECT_TIMEOUT_SECONDS: float = 5.0
-    OCR_READ_TIMEOUT_SECONDS: float = 30.0
+    OCR_CONNECT_TIMEOUT_SECONDS: float = 15.0
+    OCR_READ_TIMEOUT_SECONDS: float = 60.0
     OCR_POLL_TIMEOUT_SECONDS: float = 120.0
     OCR_POLL_INTERVAL_SECONDS: float = 1.0
     OCR_API_KEY: SecretStr | None = None
@@ -35,7 +57,7 @@ class Settings(BaseSettings):
     # AI Engine (ai-engine/app/server.py): internal assignment-generation service.
     # Generation makes one Gemini call plus one per subjective question (rubrics), so reads are slow.
     AI_SERVICE_URL: str = "http://127.0.0.1:8002"
-    AI_CONNECT_TIMEOUT_SECONDS: float = 5.0
+    AI_CONNECT_TIMEOUT_SECONDS: float = 15.0
     AI_READ_TIMEOUT_SECONDS: float = 240.0
 
     # AI answer-check scoring policy: a question earns full marks once the student covers this share

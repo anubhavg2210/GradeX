@@ -142,7 +142,10 @@ class OCRServiceClient:
             try:
                 resp = await client.post("/api/v1/ocr/process", data=data, files=files)
                 if resp.status_code == 400:
-                    detail = resp.json().get("detail", "Invalid PDF submission")
+                    try:
+                        detail = resp.json().get("detail", "Invalid PDF submission")
+                    except ValueError:
+                        detail = resp.text or "Invalid PDF submission"
                     raise OCRInvalidFileError(f"PDF validation rejected by OCR engine: {detail}")
                 resp.raise_for_status()
                 payload = resp.json()
@@ -258,7 +261,10 @@ class OCRServiceClient:
                     )
 
                 if resp.status_code == 400:
-                    detail = resp.json().get("detail", {})
+                    try:
+                        detail = resp.json().get("detail", {})
+                    except ValueError:
+                        detail = resp.text or "Job failed"
                     if isinstance(detail, dict):
                         status_val = detail.get("status")
                         err_msg = detail.get("error", "Job failed")

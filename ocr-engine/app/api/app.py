@@ -49,11 +49,11 @@ def create_app(config: APIConfig = DEFAULT_API_CONFIG) -> FastAPI:
         lifespan=lifespan,
     )
 
-    # CORS configuration for secure internal backend communication
+    # Internal service called server-to-server by the GradeX backend; credentials are not used.
     app.add_middleware(
         CORSMiddleware,
         allow_origins=["*"],
-        allow_credentials=True,
+        allow_credentials=False,
         allow_methods=["*"],
         allow_headers=["*"],
     )

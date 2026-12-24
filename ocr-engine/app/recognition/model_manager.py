@@ -99,7 +99,7 @@ class ModelManager:
                     self.handwriting_engine_status = "disabled"
 
                 # 2. PaddleOCR (primary local engine; fallback for OCR.space)
-                if self.config.backend in ("auto", "paddleocr", "ocrspace"):
+                if self.config.backend in ("auto", "paddleocr", "ocrspace") and self.config.enable_local_paddle:
                     self._load_paddle_model()
                 else:
                     self.printed_engine_status = "disabled"
