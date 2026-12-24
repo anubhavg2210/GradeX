@@ -14,11 +14,22 @@ import asyncio
 from collections.abc import Callable
 from datetime import UTC, datetime
 import logging
+from pathlib import Path
+import re
 from typing import Any, Dict, List, Optional, Protocol, Union
 from uuid import UUID, uuid4
 from pydantic import BaseModel, ConfigDict
 
-from app.schemas.integrity import HandwritingAnalysisStatus, IntegrityReport, OCRQualitySummary, SimilarSubmission
+from app.schemas.integrity import (
+    AIWritingAnalysis,
+    HandwritingAnalysisStatus,
+    IntegrityDismissalRecord,
+    IntegrityReport,
+    OCRQualitySummary,
+    PDFOriginAnalysis,
+    SimilarSubmission,
+)
+from app.services.pdf_forensics import analyze_ai_writing, analyze_pdf_forensics
 from app.schemas.ocr import (
     JobStatusResponse,
     OCRDocumentResult,
@@ -67,6 +78,57 @@ def _is_replaceable(api_status: str) -> bool:
     return api_status in ("submitted", "late_pending") or api_status.startswith("ocr_")
 
 
+def apply_ocr_corrections(
+    ocr: OCRDocumentResult, raw_corrections: Optional[Dict[str, Any]]
+) -> OCRDocumentResult:
+    """Overlay teacher-corrected text blocks or per-page full text onto an OCRDocumentResult."""
+    if not isinstance(raw_corrections, dict) or not raw_corrections:
+        return ocr
+    block_corr = raw_corrections.get("block_corrections")
+    page_corr = raw_corrections.get("page_texts")
+    block_map: Dict[str, str] = (
+        {str(k): str(v) for k, v in block_corr.items()} if isinstance(block_corr, dict) else {}
+    )
+    page_map: Dict[str, str] = (
+        {str(k): str(v) for k, v in page_corr.items()} if isinstance(page_corr, dict) else {}
+    )
+    if not block_map and not page_map:
+        return ocr
+
+    updated_pages = []
+    for page in ocr.pages:
+        page_changed = False
+        updated_blocks = []
+        for blk in page.text_blocks:
+            if blk.block_id in block_map:
+                page_changed = True
+                meta = {**blk.metadata, "teacher_corrected": True}
+                updated_blocks.append(blk.model_copy(update={"text": block_map[blk.block_id], "metadata": meta}))
+            else:
+                updated_blocks.append(blk)
+        page_key = str(page.page_number)
+        if page_key in page_map:
+            new_full_text = page_map[page_key]
+            page_changed = True
+        elif page_changed:
+            new_full_text = "\n".join(b.text for b in updated_blocks if b.text)
+        else:
+            new_full_text = page.full_text
+        if page_changed:
+            updated_pages.append(
+                page.model_copy(
+                    update={
+                        "text_blocks": updated_blocks,
+                        "full_text": new_full_text,
+                        "metadata": {**page.metadata, "teacher_corrected": True},
+                    }
+                )
+            )
+        else:
+            updated_pages.append(page)
+    return ocr.model_copy(update={"pages": updated_pages})
+
+
 class SubmissionRecord(BaseModel):
     """Internal submission record as stored in the repository."""
 
@@ -86,6 +148,7 @@ class SubmissionRecord(BaseModel):
     late_penalty_percent: Optional[float] = None
     late_decision_note: Optional[str] = None
     late_decided_at: Optional[str] = None
+    pdf_path: Optional[str] = None
 
 
 LATE_DECIDED_STATUSES = ("accepted", "rejected")
@@ -198,10 +261,12 @@ class SubmissionService:
         repository: SubmissionRepository,
         assignment_service: AssignmentService,
         ocr_client: OCRServiceClient,
+        grading_repo: Optional[Any] = None,
     ) -> None:
         self.repo = repository
         self.assignment_service = assignment_service
         self.ocr_client = ocr_client
+        self.grading_repo = grading_repo
 
     def list_submissions(self, user: CurrentUser, *, access_token: str) -> list[SubmissionRecord]:
         """List only the caller's submissions or submissions for their own assignments."""
@@ -284,6 +349,17 @@ class SubmissionService:
                 "late_decision_locked",
                 "Your teacher has already decided on this late submission, so it can no longer be replaced.",
             )
+        if previous is not None and self.grading_repo is not None:
+            list_grades = getattr(self.grading_repo, "list_by_submission_ids", None)
+            if list_grades is not None:
+                grades = await asyncio.to_thread(list_grades, [previous.id], access_token=access_token)
+                if any(getattr(getattr(g, "status", None), "value", getattr(g, "status", None)) in ("approved", "published", "rejected") for g in grades):
+                    raise SubmissionValidationError(
+                        "already_submitted",
+                        "Your submission has already been reviewed and can no longer be replaced.",
+                    )
+
+        submission_id = previous.id if previous is not None else uuid4()
 
         # 2. Submit to OCR service
         try:
@@ -312,6 +388,30 @@ class SubmissionService:
             status=initial_status,
             access_token=access_token,
         )
+
+        # 3b. Persist original PDF in Supabase Storage (`student-submissions` bucket)
+        upload_pdf = getattr(self.repo, "upload_pdf", None)
+        set_pdf_path = getattr(self.repo, "set_pdf_path", None)
+        if upload_pdf is not None and set_pdf_path is not None:
+            safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", Path(filename).name).strip("._") or "submission.pdf"
+            storage_path = f"{student.id}/{record.id}/{uuid4().hex[:8]}/{safe_name}"
+            try:
+                await asyncio.to_thread(upload_pdf, storage_path, file_bytes, access_token=access_token)
+                await asyncio.to_thread(set_pdf_path, record.id, storage_path, access_token=access_token)
+                record = record.model_copy(update={"pdf_path": storage_path, "filename": safe_name})
+            except SubmissionIntegrationNotConfiguredError:
+                pass
+            except Exception as e:
+                logger.warning("Failed to upload submission PDF to Supabase Storage: %s", e)
+
+        # 3c. Run lightweight PDF origin forensics once at upload time (zero later Storage egress)
+        save_forensics = getattr(self.repo, "save_pdf_forensics", None)
+        if save_forensics is not None:
+            try:
+                forensics = await asyncio.to_thread(analyze_pdf_forensics, file_bytes)
+                await asyncio.to_thread(save_forensics, record.id, forensics, access_token=access_token)
+            except Exception as e:
+                logger.debug("Skipping pdf_forensics persistence: %s", e)
 
         # 4. The replaced upload's OCR job is no longer needed; stop it so it does not keep
         #    using CPU. Best-effort: the new submission is already saved either way.
@@ -350,9 +450,11 @@ class SubmissionService:
                 warnings = ocr_status.warnings
                 error_msg = ocr_status.error
 
-                # Map OCR status to submission status if changed
+                # Map OCR status to submission status only while still in the OCR stage;
+                # never revert review/grading/published/late statuses back to ocr_*.
+                can_advance_ocr = submission.status == "submitted" or submission.status.startswith("ocr_")
                 mapped_status = f"ocr_{ocr_status.status}"
-                if mapped_status != submission.status:
+                if can_advance_ocr and mapped_status != submission.status:
                     await asyncio.to_thread(
                         self.repo.update_status,
                         submission_id=submission.id,
@@ -398,7 +500,45 @@ class SubmissionService:
 
         # Returns either OCRDocumentResult (200) or JobStatusResponse (202 processing)
         res = await self.ocr_client.get_job_result(submission.ocr_job_id)
+        if isinstance(res, OCRDocumentResult):
+            get_corr = getattr(self.repo, "get_ocr_corrections", None)
+            if get_corr is not None:
+                corr = await asyncio.to_thread(get_corr, submission.id, access_token=access_token)
+                res = apply_ocr_corrections(res, corr)
         return res
+
+    async def save_ocr_corrections(
+        self,
+        teacher: CurrentUser,
+        submission_id: UUID,
+        block_corrections: Dict[str, str],
+        page_texts: Dict[str, str],
+        *,
+        access_token: str,
+    ) -> OCRDocumentResult:
+        """Teacher-only: persist corrected OCR block/page text and return updated OCRDocumentResult."""
+        if teacher.role is not Role.TEACHER:
+            raise SubmissionPermissionError("Only teachers can save OCR corrections")
+        submission = await asyncio.to_thread(self.repo.get, submission_id, access_token=access_token)
+        if not submission:
+            raise SubmissionNotFoundError("Submission not found")
+        await asyncio.to_thread(self._check_access, teacher, submission, access_token=access_token)
+        if not submission.ocr_job_id:
+            raise SubmissionValidationError("no_ocr_job", "No OCR processing job is associated with this submission.")
+        raw = await self.ocr_client.get_job_result(submission.ocr_job_id)
+        if not isinstance(raw, OCRDocumentResult):
+            raise SubmissionValidationError("ocr_not_ready", "OCR is still processing this submission.")
+        payload = {
+            "block_corrections": {str(k): str(v) for k, v in block_corrections.items()},
+            "page_texts": {str(k): str(v) for k, v in page_texts.items()},
+            "updated_at": datetime.now(UTC).isoformat(),
+            "updated_by": str(teacher.id),
+        }
+        save_fn = getattr(self.repo, "save_ocr_corrections", None)
+        if save_fn is None:
+            raise SubmissionIntegrationNotConfiguredError("OCR correction storage is not configured")
+        await asyncio.to_thread(save_fn, submission.id, payload, access_token=access_token)
+        return apply_ocr_corrections(raw, payload)
 
     async def analyze_submission_integrity(
         self,
@@ -523,11 +663,36 @@ class SubmissionService:
 
         handwriting = await self._handwriting_analysis(submission.ocr_job_id)
         quality = summarize_ocr(current_result)
+        full_ocr_text = "\n\n".join(
+            p.full_text for p in sorted(current_result.pages, key=lambda pg: pg.page_number) if p.full_text
+        )
+        ai_writing = AIWritingAnalysis.model_validate(analyze_ai_writing(full_ocr_text))
+        get_forensics = getattr(self.repo, "get_pdf_forensics", None)
+        raw_forensics = (
+            await asyncio.to_thread(get_forensics, submission.id, access_token=access_token)
+            if get_forensics is not None
+            else None
+        )
+        pdf_origin = (
+            PDFOriginAnalysis.model_validate(raw_forensics)
+            if isinstance(raw_forensics, dict)
+            else PDFOriginAnalysis()
+        )
+        get_dismissals = getattr(self.repo, "get_integrity_dismissals", None)
+        raw_dismissals = (
+            await asyncio.to_thread(get_dismissals, submission.id, access_token=access_token)
+            if get_dismissals is not None
+            else {}
+        )
+        dismissals = {
+            k: IntegrityDismissalRecord.model_validate(v)
+            for k, v in (raw_dismissals or {}).items()
+            if isinstance(v, dict) and v.get("dismissed")
+        }
         notes = [
             "This compares OCR text only with submissions for the same assignment; it does not search the internet.",
             "Text similarity is a review signal, not a finding of misconduct. Semantic embeddings are not configured.",
             "Printed OCR regions are excluded to reduce repeated question-prompt matches; question-level answer alignment is unavailable.",
-            "Results are computed on request and are not persisted; no teacher decision or audit history is recorded yet.",
         ]
         if skipped:
             notes.append(f"{skipped} same-assignment submission(s) could not be compared because OCR was unavailable or incomplete.")
@@ -550,24 +715,154 @@ class SubmissionService:
                 "Possible different handwriting within this submission (unvalidated heuristic; teacher-only). "
                 "Compare the line samples yourself before drawing any conclusion."
             )
+        if ai_writing.status == "possible_ai_assisted":
+            notes.append(f"AI-copied writing signal (heuristic): {ai_writing.summary}")
+        if pdf_origin.status == "possible_ai_generated":
+            notes.append(f"PDF/image origin metadata signal: {pdf_origin.summary}")
+
+        has_active_signal = (
+            (bool(evidence) or copy_flag) and "similarity" not in dismissals
+        ) or (
+            handwriting.status == "possible_different_handwriting" and "handwriting" not in dismissals
+        ) or (
+            ai_writing.status == "possible_ai_assisted" and "ai_writing" not in dismissals
+        ) or (
+            pdf_origin.status == "possible_ai_generated" and "ai_origin" not in dismissals
+        )
 
         return IntegrityReport(
             submission_id=submission.id,
-            review_status=(
-                "needs_teacher_review"
-                if evidence or copy_flag or handwriting.status == "possible_different_handwriting"
-                else "no_matches"
-            ),
+            review_status="needs_teacher_review" if has_active_signal else "no_matches",
             copy_flag=copy_flag,
             similar_submissions=similar,
             comparisons_completed=comparisons_completed,
             comparisons_skipped=skipped,
             comparison_complete=skipped == 0,
             handwriting_analysis=handwriting,
+            ai_writing_analysis=ai_writing,
+            pdf_origin_analysis=pdf_origin,
+            dismissals=dismissals,
             ocr_quality=quality,
             evidence=evidence,
             notes=notes,
         )
+
+    async def dismiss_integrity_signal(
+        self,
+        teacher: CurrentUser,
+        submission_id: UUID,
+        signal_key: str,
+        dismissed: bool,
+        note: Optional[str],
+        *,
+        access_token: str,
+    ) -> dict[str, IntegrityDismissalRecord]:
+        if teacher.role is not Role.TEACHER:
+            raise SubmissionPermissionError("Only teachers can update integrity dismissals")
+        submission = await asyncio.to_thread(self.repo.get, submission_id, access_token=access_token)
+        if not submission:
+            raise SubmissionNotFoundError("Submission not found")
+        await asyncio.to_thread(self._check_access, teacher, submission, access_token=access_token)
+        save_fn = getattr(self.repo, "save_integrity_dismissal", None)
+        if save_fn is None:
+            raise SubmissionIntegrationNotConfiguredError("Integrity dismissal storage is not configured")
+        raw = await asyncio.to_thread(
+            save_fn,
+            submission_id,
+            signal_key,
+            dismissed,
+            note,
+            teacher_id=teacher.id,
+            access_token=access_token,
+        )
+        return {
+            k: IntegrityDismissalRecord.model_validate(v)
+            for k, v in (raw or {}).items()
+            if isinstance(v, dict) and v.get("dismissed")
+        }
+
+    async def submit_assignment_mcq(
+        self,
+        student: CurrentUser,
+        assignment_id: UUID,
+        answers: list[dict[str, Any]],
+        *,
+        access_token: str,
+    ) -> SubmissionRecord:
+        """Persist an online MCQ quiz submission directly into submissions + submission_answers."""
+        if student.role is not Role.STUDENT:
+            raise SubmissionPermissionError("Only students can submit assignments")
+        assignment = await asyncio.to_thread(
+            self.assignment_service.get_for, student, assignment_id, access_token=access_token
+        )
+        questions = list(assignment.content.questions)
+        if not questions:
+            raise SubmissionValidationError("no_questions", "This assignment has no questions.")
+        if not all(getattr(q, "type", None) == "mcq" for q in questions):
+            raise SubmissionValidationError(
+                "not_mcq_only", "Online MCQ submission is only for MCQ assignments; upload a PDF instead."
+            )
+
+        previous = next(
+            (
+                s
+                for s in await asyncio.to_thread(self.repo.list_by_student, student.id, access_token=access_token)
+                if s.assignment_id == assignment_id
+            ),
+            None,
+        )
+        if previous is not None:
+            if not _is_replaceable(previous.status) or previous.late_status in LATE_DECIDED_STATUSES:
+                raise SubmissionValidationError(
+                    "already_submitted",
+                    "You have already submitted this assignment and it is being reviewed, so it can no longer be replaced.",
+                )
+        submission_id = previous.id if previous is not None else uuid4()
+
+        # Fetch real question UUIDs when repository exposes them; fall back to deterministic UUID5 otherwise.
+        from uuid import NAMESPACE_URL, uuid5
+
+        get_q_fn = getattr(self.assignment_service._repository, "get_questions", None)
+        q_records = (
+            await asyncio.to_thread(get_q_fn, assignment_id, access_token=access_token)
+            if get_q_fn is not None
+            else []
+        )
+        q_id_by_pos = {qr.position: qr.id for qr in q_records}
+
+        by_pos = {int(a["question_position"]): str(a["selected_option_id"]) for a in answers}
+        answer_rows: list[dict[str, Any]] = []
+        for pos, q in enumerate(questions, start=1):
+            selected = by_pos.get(pos)
+            if not selected:
+                raise SubmissionValidationError("missing_answer", f"Select an answer for question {pos}.")
+            valid_ids = {opt.id for opt in getattr(q, "options", [])}
+            if selected not in valid_ids:
+                raise SubmissionValidationError("invalid_option", f"Invalid option '{selected}' for question {pos}.")
+            qid = q_id_by_pos.get(pos) or uuid5(NAMESPACE_URL, f"{assignment_id}:{pos}")
+            opt_text = next((opt.text for opt in q.options if opt.id == selected), "")
+            answer_rows.append(
+                {
+                    "question_id": str(qid),
+                    "selected_option_id": selected,
+                    "answer_text": f"Q{pos}. Selected {selected}) {opt_text}".strip(),
+                }
+            )
+
+        record = await asyncio.to_thread(
+            self.repo.create,
+            submission_id=submission_id,
+            assignment_id=assignment_id,
+            student_id=student.id,
+            filename="mcq-submission.json",
+            ocr_job_id=None,
+            status="submitted",
+            access_token=access_token,
+        )
+        save_answers = getattr(self.repo, "save_student_answers", None)
+        if save_answers is not None:
+            await asyncio.to_thread(save_answers, record.id, answer_rows, access_token=access_token)
+        return record
 
     def _question_texts(self, user: CurrentUser, assignment_id: UUID, access_token: str) -> list[str]:
         """The assignment's question texts, so answers that copy the question aren't counted as copying.
@@ -643,6 +938,33 @@ class SubmissionService:
         if record is None:
             raise SubmissionRepositoryError("Late decision could not be saved (check submissions RLS)")
         return record
+
+    async def get_submission_pdf_url(
+        self,
+        user: CurrentUser,
+        submission_id: UUID,
+        *,
+        access_token: str,
+    ) -> Dict[str, Any]:
+        """Return a short-lived signed URL for the student's uploaded PDF in Supabase Storage."""
+        submission = await asyncio.to_thread(self.repo.get, submission_id, access_token=access_token)
+        if not submission:
+            raise SubmissionNotFoundError("Submission not found")
+        await asyncio.to_thread(self._check_access, user, submission, access_token=access_token)
+        if not submission.pdf_path:
+            raise SubmissionNotFoundError("No PDF file is stored in cloud storage for this submission.")
+        get_signed_url = getattr(self.repo, "get_pdf_signed_url", None)
+        if get_signed_url is None:
+            raise SubmissionIntegrationNotConfiguredError("Submission PDF storage is not configured")
+        url = await asyncio.to_thread(get_signed_url, submission.pdf_path, access_token=access_token)
+        if not url:
+            raise SubmissionNotFoundError("Submission PDF file could not be located in cloud storage.")
+        return {
+            "submission_id": str(submission.id),
+            "filename": submission.filename,
+            "url": url,
+            "expires_in": 15 * 60,
+        }
 
     async def cancel_submission_ocr_job(
         self,

@@ -142,3 +142,89 @@ def test_endpoint_analyses_stored_job_and_caches(tmp_path, monkeypatch):
     assert (job_dir / "handwriting.json").is_file()
     assert client.get("/api/v1/ocr/handwriting/job-" + "0" * 32).status_code == 404
     JobManager.reset_instance()
+
+
+def test_printed_blocks_excluded_and_multiline_vision_blocks_sliced():
+    rng = np.random.default_rng(7)
+    lines_slanted = [_line_image(f"{SENTENCES[i % len(SENTENCES)]} line {i}", "slanted", rng) for i in range(8)]
+    lines_upright = [_line_image(f"{SENTENCES[i % len(SENTENCES)]} other {i}", "upright", rng) for i in range(8)]
+    # Stack into single multi-line paragraph blocks (like Gemini Vision outputs) with a printed question prompt
+    printed_question = _line_image("Question 1. Describe the historical monuments briefly.", "upright", rng)
+    para_p1 = np.vstack(lines_slanted)
+    para_p2 = np.vstack([printed_question, *lines_upright])
+
+    pages = [
+        {
+            "page_number": 1,
+            "image": para_p1,
+            "blocks": [
+                {
+                    "text": "\n".join(f"{SENTENCES[i % len(SENTENCES)]} line {i}" for i in range(8)),
+                    "bbox": (0, 0, 900, para_p1.shape[0]),
+                    "type": "handwritten",
+                    "handwritten": True,
+                }
+            ],
+        },
+        {
+            "page_number": 2,
+            "image": para_p2,
+            "blocks": [
+                {
+                    "text": "Question 1. Describe the historical monuments briefly.",
+                    "bbox": (0, 0, 900, 70),
+                    "type": "printed",
+                    "handwritten": False,
+                },
+                {
+                    "text": "\n".join(f"{SENTENCES[i % len(SENTENCES)]} other {i}" for i in range(8)),
+                    "bbox": (0, 70, 900, para_p2.shape[0]),
+                    "type": "handwritten",
+                    "handwritten": True,
+                },
+            ],
+        },
+    ]
+    collected = collect_lines(pages)
+    assert all("Question 1." not in ln.text for ln in collected)
+    assert len(collected) >= 14
+    result = analyze(pages)
+    assert result["status"] == "possible_different_handwriting"
+    assert len(result["flagged"]) == 1
+
+
+def test_job_loader_preserves_type_and_handwritten_metadata(tmp_path):
+    from app.handwriting.job_loader import load_job_pages
+
+    job_dir = tmp_path / ("job-" + "cd" * 16)
+    enhanced = job_dir / "artifacts" / "sub-2" / "enhanced"
+    enhanced.mkdir(parents=True)
+    img = _line_image("the stupa has a large hemispherical dome", "slanted", np.random.default_rng(1))
+    cv2.imwrite(str(enhanced / "page_001.png"), img)
+    result = {
+        "job_id": job_dir.name,
+        "submission_id": "sub-2",
+        "status": "completed",
+        "pages": [
+            {
+                "page_number": 1,
+                "width": img.shape[1],
+                "height": img.shape[0],
+                "text_blocks": [
+                    {
+                        "block_id": "b1",
+                        "sequence": 1,
+                        "type": "printed",
+                        "text": "Printed question prompt",
+                        "bounding_box": {"x1": 0, "y1": 0, "x2": img.shape[1], "y2": img.shape[0]},
+                        "metadata": {"handwritten": False},
+                    }
+                ],
+            }
+        ],
+    }
+    (job_dir / "result.json").write_text(json.dumps(result), encoding="utf-8")
+    loaded = load_job_pages(job_dir)
+    assert loaded[0]["blocks"][0]["type"] == "printed"
+    assert loaded[0]["blocks"][0]["handwritten"] is False
+    assert collect_lines(loaded) == []

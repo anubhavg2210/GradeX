@@ -75,6 +75,22 @@ class GradingRequest(BaseSchema):
         max_length=4,
         description="Pictures the teacher attached to this question (graph, diagram, ...); shown to the grader.",
     )
+    syllabus_text: Optional[str] = Field(
+        default=None,
+        description="Teacher-only syllabus scope for this assignment.",
+    )
+    rulebook_text: Optional[str] = Field(
+        default=None,
+        description="Teacher-only mandatory grading rulebook (marking rules, deductions, constraints).",
+    )
+    question_mode: str = Field(
+        default="standard",
+        description="'standard' or 'programming' (lenient on handwritten indentation & capitalization).",
+    )
+    programming_language: Optional[str] = Field(
+        default=None,
+        description="Optional programming language hint for code evaluation.",
+    )
 
 
 class ReferenceImage(BaseSchema):
@@ -206,7 +222,7 @@ class QuestionGrade(BaseSchema):
         # Criteria sum reconciliation with floating point tolerance
         crit_sum = sum(c.awarded_marks for c in self.criterion_evaluations)
         if abs(crit_sum - clamped) > 0.05:
-            clamped = round(crit_sum, 2)
+            clamped = max(0.0, min(round(crit_sum, 2), self.max_marks))
         object.__setattr__(self, "awarded_marks", clamped)
         return self
 

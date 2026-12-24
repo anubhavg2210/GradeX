@@ -94,7 +94,7 @@ def test_student_assignment_list_never_reads_answer_keys_and_is_batched():
     course = str(uuid4())
     student = str(uuid4())
     _, tables = _tables(10, course_id=course)
-    tables["course_enrollments"] = [{"course_id": course, "student_id": student}]
+    tables["course_enrollments"] = [{"course_id": course, "student_id": student, "status": "active"}]
     client = _CountingClient(tables)
     with patch("app.database.assignment_repository.get_user_supabase", return_value=client):
         records = SupabaseAssignmentRepository().list_published_for_student(student, access_token="t")
@@ -102,8 +102,8 @@ def test_student_assignment_list_never_reads_answer_keys_and_is_batched():
     assert client.queries == ["assignments", "course_enrollments", "assignment_questions"]
     assert all(q.expected_answer is None for r in records for q in r.content.questions)
 
-    # Not enrolled: nothing listed, and no question query at all.
-    client = _CountingClient({**tables, "course_enrollments": []})
+    # Not enrolled or dropped: nothing listed, and no question query at all.
+    client = _CountingClient({**tables, "course_enrollments": [{"course_id": course, "student_id": student, "status": "dropped"}]})
     with patch("app.database.assignment_repository.get_user_supabase", return_value=client):
         assert SupabaseAssignmentRepository().list_published_for_student(student, access_token="t") == []
 

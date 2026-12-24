@@ -81,6 +81,9 @@ class Settings(BaseSettings):
     TINYFISH_API_KEY: SecretStr | None = None
     TINYFISH_SEARCH_URL: str = "https://api.search.tinyfish.ai"
     TINYFISH_TIMEOUT_SECONDS: float = 12.0
+    FIRECRAWL_API_KEY: SecretStr | None = None
+    FIRECRAWL_SEARCH_URL: str = "https://api.firecrawl.dev/v2/search"
+    FIRECRAWL_TIMEOUT_SECONDS: float = 15.0
     # Suggested bonus = this share of the question's marks (rounded to 0.5), for an answer scoring at least
     # METHOD_BONUS_MIN_SCORE of the question. Teachers may award up to METHOD_BONUS_MAX_SHARE per question.
     METHOD_BONUS_SUGGESTED_SHARE: float = Field(default=0.2, ge=0.0, le=1.0)

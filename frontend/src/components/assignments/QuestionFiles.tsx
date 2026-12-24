@@ -49,6 +49,7 @@ export function QuestionFileGallery({ files }: { files: QuestionAttachment[] }) 
 export function useAssignmentFiles(assignmentId: string | undefined) {
   const [byQuestion, setByQuestion] = useState<Record<number, QuestionAttachment[]>>({});
   useEffect(() => {
+    setByQuestion({});
     if (!assignmentId) return;
     let active = true;
     attachmentService
@@ -99,6 +100,10 @@ export function useQuestionFiles(assignmentId: string | undefined, questionKeys:
   const bound = useRef(false);
 
   useEffect(() => {
+    setSaved([]);
+    setStaged({});
+    setLoaded(assignmentId ? null : []);
+    bound.current = false;
     if (!assignmentId) return;
     let active = true;
     attachmentService

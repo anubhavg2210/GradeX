@@ -22,9 +22,10 @@ Docs: https://ai.google.dev/gemini-api/docs/vision , https://ai.google.dev/gemin
 import base64
 import json
 import logging
+import re
 import time
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import cv2
 import httpx
@@ -32,7 +33,7 @@ import numpy as np
 
 logger = logging.getLogger(__name__)
 
-CONTENT_TYPES = ("text", "math", "table", "diagram", "graph")
+CONTENT_TYPES = ("text", "math", "code", "table", "diagram", "graph")
 
 
 class VisionLLMError(Exception):
@@ -50,6 +51,9 @@ Block types:
   Put LaTeX WITHOUT surrounding $ delimiters in "latex" (e.g. \\frac{a}{b}, \\int_0^1 x^2\\,dx,
   \\begin{bmatrix}1&2\\\\3&4\\end{bmatrix}, \\ce{2H2 + O2 -> 2H2O}) and the same LaTeX in "content".
   Use one block per line of a multi-line derivation.
+- "code": handwritten or printed source code, algorithm steps, functions, loops, or SQL queries. Put the
+  exact code transcription in "content" with one line per statement and original casing preserved; do
+  not fix syntax errors or missing semicolons.
 - "table": put each row as an array of cell strings in "rows" (header row first; use "" for empty cells,
   LaTeX in $...$ for math inside cells) and a GitHub-Markdown rendering of the table in "content".
 - "diagram": drawings, circuits, flowcharts, labelled figures, geometry constructions, ray diagrams,
@@ -376,3 +380,199 @@ class GeminiVisionClient:
             raise VisionLLMError(f"Vision API returned invalid JSON: {e}") from e
 
         return parse_page_response(payload, page_w, page_h)
+
+
+def _extract_json_payload(raw: str) -> Dict[str, Any]:
+    """Parse JSON from an OpenAI-compatible vision reply (strips fences / <think> prose)."""
+    text = (raw or "").strip()
+    fenced = re.search(r"```(?:json)?\s*([\s\S]*?)\s*```", text, re.IGNORECASE)
+    if fenced:
+        text = fenced.group(1).strip()
+    if not text.startswith("{"):
+        start, end = text.find("{"), text.rfind("}")
+        if start != -1 and end > start:
+            text = text[start : end + 1]
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError as e:
+        raise VisionLLMError(f"Vision API returned invalid JSON: {e}") from e
+    if not isinstance(parsed, dict):
+        raise VisionLLMError("Vision API returned non-object JSON")
+    return parsed
+
+
+def _run_model_chain(
+    models: List[str],
+    skip_until: Dict[str, float],
+    call_fn: Callable[[str], Tuple[List[VisionBlock], List[str]]],
+    provider_tag: str,
+) -> VisionPageAnalysis:
+    """Try models in order, skipping models in cooldown on quota/availability errors."""
+    now = time.monotonic()
+    active = [m for m in models if skip_until.get(m, 0.0) <= now]
+    if not active:
+        raise VisionLLMError("Vision HTTP 429: all vision models are cooling down after quota/availability errors")
+
+    last_error: Optional[VisionLLMError] = None
+    for model in active:
+        try:
+            blocks, languages = call_fn(model)
+        except VisionLLMError as e:
+            if any(marker in str(e).lower() for marker in _MODEL_SKIP_MARKERS):
+                skip_until[model] = time.monotonic() + _MODEL_COOLDOWN_SECONDS
+                logger.warning("Vision model %s skipped for %ds: %s", model, _MODEL_COOLDOWN_SECONDS, str(e)[:160])
+                last_error = e
+                continue
+            raise
+        logger.info(
+            "Vision %s (%s): %d blocks (%s), languages=%s",
+            provider_tag,
+            model,
+            len(blocks),
+            ", ".join(
+                f"{k}={sum(1 for b in blocks if b.kind == k)}"
+                for k in CONTENT_TYPES
+                if any(b.kind == k for b in blocks)
+            ),
+            languages,
+        )
+        return VisionPageAnalysis(blocks=blocks, languages=languages, model_version=f"{provider_tag}-vision:{model}")
+    assert last_error is not None
+    raise last_error
+
+
+class OpenAIVisionClient:
+    """OpenAI-compatible Vision client (used for Groq Vision & OpenRouter Vision)."""
+
+    def __init__(
+        self,
+        provider: str,
+        api_key: str,
+        model: str,
+        base_url: str,
+        timeout_seconds: float = 120.0,
+        max_image_side: int = 2048,
+        fallback_models: Optional[List[str]] = None,
+        extra_headers: Optional[Dict[str, str]] = None,
+        extra_body: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        if not api_key:
+            raise ValueError(f"{provider} Vision API key is required")
+        self.provider = provider
+        self.api_key = api_key
+        self.model = model
+        self.fallback_models = [m for m in (fallback_models or []) if m and m != model]
+        self.base_url = base_url.rstrip("/")
+        self.timeout_seconds = timeout_seconds
+        self.max_image_side = max_image_side
+        self.extra_headers = extra_headers or {}
+        self._extra_body = dict(extra_body or {})
+        self._extra_body_unsupported: set[str] = set()
+        self._skip_until: Dict[str, float] = {}
+
+    @property
+    def model_version(self) -> str:
+        return f"{self.provider}-vision:{self.model}"
+
+    def analyze_page(self, image: np.ndarray) -> VisionPageAnalysis:
+        """Read a page image via an OpenAI-compatible vision chat-completions API."""
+        if image is None or image.size == 0:
+            return VisionPageAnalysis(model_version=self.model_version)
+        page_h, page_w = image.shape[:2]
+        jpeg_b64 = base64.b64encode(_encode_jpeg(image, self.max_image_side)).decode("ascii")
+        system_prompt = (
+            f"{PAGE_PROMPT}\n\nRespond with a single valid JSON object only (no markdown fences) "
+            f"matching this schema:\n{json.dumps(RESPONSE_SCHEMA)}"
+        )
+        return _run_model_chain(
+            [self.model, *self.fallback_models],
+            self._skip_until,
+            lambda m: self._call_model(m, system_prompt, jpeg_b64, page_w, page_h),
+            self.provider,
+        )
+
+    def _call_model(
+        self, model: str, system_prompt: str, jpeg_b64: str, page_w: int, page_h: int
+    ) -> Tuple[List[VisionBlock], List[str]]:
+        url = f"{self.base_url}/chat/completions"
+        headers = {"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json", **self.extra_headers}
+        messages = [
+            {"role": "system", "content": system_prompt},
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "Transcribe and structure every block on this assignment page."},
+                    {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{jpeg_b64}"}},
+                ],
+            },
+        ]
+
+        modes: List[Optional[Dict[str, Any]]] = [{"response_format": {"type": "json_object"}}, None]
+        raw_text = ""
+        for idx, mode in enumerate(modes):
+            payload: Dict[str, Any] = {"model": model, "messages": messages, "temperature": 0.0}
+            if self._extra_body and model not in self._extra_body_unsupported:
+                payload.update(self._extra_body)
+            if mode:
+                payload.update(mode)
+            resp = self._post_json(url, headers, payload, model)
+            if resp.status_code in (400, 422):
+                err_lower = resp.text.lower()
+                if self._extra_body and any(k in err_lower for k in self._extra_body):
+                    self._extra_body_unsupported.add(model)
+                    payload = {k: v for k, v in payload.items() if k not in self._extra_body}
+                    resp = self._post_json(url, headers, payload, model)
+                elif idx < len(modes) - 1:
+                    continue
+            if resp.status_code != 200:
+                raise VisionLLMError(f"Vision HTTP {resp.status_code} ({self.provider}:{model}): {resp.text[:300]}")
+            try:
+                data = resp.json()
+                raw_text = str(data["choices"][0]["message"]["content"] or "")
+            except (ValueError, KeyError, IndexError, TypeError) as e:
+                raise VisionLLMError(f"Vision API returned unexpected payload ({self.provider}): {e}") from e
+            if not raw_text.strip():
+                raise VisionLLMError(f"Vision API returned empty content ({self.provider}:{model})")
+            break
+
+        return parse_page_response(_extract_json_payload(raw_text), page_w, page_h)
+
+    def _post_json(self, url: str, headers: Dict[str, str], payload: Dict[str, Any], model: str) -> httpx.Response:
+        try:
+            return httpx.post(url, headers=headers, json=payload, timeout=self.timeout_seconds)
+        except httpx.HTTPError as e:
+            raise VisionLLMError(f"Vision request failed ({self.provider}:{model}): {type(e).__name__}: {e}") from e
+
+
+class FallbackVisionClient:
+    """Tries configured vision clients in order (Groq Vision -> OpenRouter Vision -> Gemini Vision)."""
+
+    def __init__(self, clients: List[Any]) -> None:
+        if not clients:
+            raise ValueError("FallbackVisionClient requires at least one client")
+        self.clients = clients
+
+    @property
+    def model(self) -> str:
+        return getattr(self.clients[0], "model", "fallback-vision")
+
+    @property
+    def model_version(self) -> str:
+        return getattr(self.clients[0], "model_version", "fallback-vision")
+
+    def analyze_page(self, image: np.ndarray) -> VisionPageAnalysis:
+        last_error: Optional[VisionLLMError] = None
+        for idx, client in enumerate(self.clients):
+            try:
+                return client.analyze_page(image)
+            except VisionLLMError as exc:
+                last_error = exc
+                if idx < len(self.clients) - 1:
+                    logger.warning(
+                        "Vision provider %s failed (%s); falling back to %s",
+                        getattr(client, "model_version", type(client).__name__),
+                        str(exc)[:160],
+                        getattr(self.clients[idx + 1], "model_version", type(self.clients[idx + 1]).__name__),
+                    )
+        assert last_error is not None
+        raise last_error

@@ -265,3 +265,15 @@ class AssignmentGenerationRequest(BaseSchema):
         ),
     )
 
+
+class QuestionPaperParseRequest(BaseSchema):
+    """Request to parse teacher-reviewed OCR text of a question paper into structured questions."""
+
+    course_id: str = Field(default="default", min_length=1)
+    paper_text: str = Field(min_length=10, max_length=120_000, description="OCR text of the uploaded question paper.")
+    total_marks: Optional[float] = Field(default=None, gt=0, le=1000)
+    title: Optional[str] = Field(default=None, max_length=200)
+    course_materials: Optional[str] = Field(default=None, max_length=120_000)
+    syllabus: Optional[str] = Field(default=None, max_length=60_000)
+    teacher_instructions: Optional[str] = Field(default=None, max_length=2000)
+

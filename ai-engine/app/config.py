@@ -39,7 +39,27 @@ class Settings:
         default_factory=lambda: _csv(os.getenv("GEMINI_FALLBACK_MODELS", "gemini-3.5-flash-lite,gemini-3.5-flash"))
     )
 
-    # OpenRouter (OpenAI-compatible API) — primary provider
+    # Groq (ultra-fast OpenAI-compatible text LLM — primary for text-only tasks)
+    groq_api_key: Optional[str] = field(default_factory=lambda: os.getenv("GROQ_API_KEY"))
+    groq_model: str = field(
+        default_factory=lambda: os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")
+    )
+    groq_fallback_models: List[str] = field(
+        default_factory=lambda: _csv(
+            os.getenv("GROQ_FALLBACK_MODELS", "openai/gpt-oss-20b,qwen/qwen3.8-27b")
+        )
+    )
+    groq_base_url: str = field(
+        default_factory=lambda: os.getenv("GROQ_BASE_URL", "https://api.groq.com/openai/v1")
+    )
+    groq_reasoning_effort: str = field(
+        default_factory=lambda: os.getenv("GROQ_REASONING_EFFORT", "low").strip().lower()
+    )
+    groq_vision_models: List[str] = field(
+        default_factory=lambda: _csv(os.getenv("GROQ_VISION_MODELS", "qwen/qwen3.8-27b"))
+    )
+
+    # OpenRouter (OpenAI-compatible API) — text & multimodal fallback provider
     openrouter_api_key: Optional[str] = field(default_factory=lambda: os.getenv("OPENROUTER_API_KEY"))
     openrouter_model: str = field(
         default_factory=lambda: os.getenv("OPENROUTER_MODEL", "google/gemma-4-31b-it:free")
@@ -64,7 +84,7 @@ class Settings:
     # Order in which providers are tried. Providers without an API key are skipped.
     llm_provider_order: List[str] = field(
         default_factory=lambda: [
-            p.lower() for p in _csv(os.getenv("LLM_PROVIDER_ORDER", "openrouter,gemini"))
+            p.lower() for p in _csv(os.getenv("LLM_PROVIDER_ORDER", "groq,openrouter,gemini"))
         ]
     )
     # Retries on the *same* model before failing over to the next one. Kept low because

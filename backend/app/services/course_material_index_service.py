@@ -15,8 +15,10 @@ from starlette.concurrency import run_in_threadpool
 from app.core.config import settings
 from app.services.ai_generation_service import AIGenerationError, AIServiceUnavailableError, AITimeoutError
 from app.services.course_material_service import (
+    IMAGE_EXTENSIONS,
     MaterialExtractionError,
     extract_course_material_pages,
+    image_bytes_to_pdf,
 )
 from app.services.ocr_client import OCRServiceClient
 
@@ -43,14 +45,19 @@ class CourseMaterialIndexService:
 
     async def upload(self, course_id: str, filename: str, data: bytes) -> dict[str, Any]:
         """Extract (PDF/DOCX/PPTX/TXT; scanned PDFs via OCR) and index one file for a course."""
-        extracted = await run_in_threadpool(extract_course_material_pages, filename, data)
+        extracted = await run_in_threadpool(extract_course_material_pages, filename, data, allow_images=True)
         pages = extracted.pages
         source = "text_layer"
         if extracted.needs_ocr:
-            pages = await self._ocr_pages(data, extracted.filename)
+            ext = extracted.filename.rsplit(".", 1)[-1].lower() if "." in extracted.filename else ""
+            if ext in IMAGE_EXTENSIONS:
+                ocr_data, ocr_name = await run_in_threadpool(image_bytes_to_pdf, extracted.filename, data)
+            else:
+                ocr_data, ocr_name = data, extracted.filename
+            pages = await self._ocr_pages(ocr_data, ocr_name)
             source = "ocr"
             if not pages:
-                raise MaterialExtractionError("no_text", "No readable text was found in this PDF, even with OCR.")
+                raise MaterialExtractionError("no_text", "No readable text was found in this file, even with OCR.")
 
         result = await self._request(
             "POST",

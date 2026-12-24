@@ -13,6 +13,7 @@ from app.schemas.ai_generation import (
     AssignmentGenerationRequest,
     GeneratedAssignmentDraft,
     GeneratedQuestion,
+    QuestionPaperParseRequest,
 )
 
 logger = logging.getLogger(__name__)
@@ -47,13 +48,12 @@ class AIGenerationService:
         self.timeout = httpx.Timeout(settings.AI_READ_TIMEOUT_SECONDS, connect=settings.AI_CONNECT_TIMEOUT_SECONDS)
         self._transport = transport
 
-    async def generate(self, request: AssignmentGenerationRequest) -> GeneratedAssignmentDraft:
-        payload = _engine_payload(request)
+    async def _post_engine(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
         try:
             async with httpx.AsyncClient(
                 base_url=self.base_url, timeout=self.timeout, transport=self._transport
             ) as client:
-                response = await client.post("/v1/assignments/generate", json=payload)
+                response = await client.post(path, json=payload)
         except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
             logger.error("AI Engine unreachable: %s", type(exc).__name__)
             raise AIServiceUnavailableError("AI Engine is unreachable") from exc
@@ -72,13 +72,42 @@ class AIGenerationService:
         if response.status_code != 200:
             logger.error("AI Engine returned status %d", response.status_code)
             raise AIGenerationError(f"AI Engine returned status {response.status_code}")
+        return response.json()
 
+    async def generate(self, request: AssignmentGenerationRequest) -> GeneratedAssignmentDraft:
+        payload = _engine_payload(request)
+        raw = await self._post_engine("/v1/assignments/generate", payload)
         try:
             return map_engine_draft(
-                response.json(), request.total_marks, grounded=bool(payload["course_materials"])
+                raw, request.total_marks, grounded=bool(payload["course_materials"])
             )
         except (ValueError, KeyError, TypeError) as exc:
             logger.error("AI Engine response could not be mapped: %s", type(exc).__name__)
+            raise AIGenerationError("AI Engine returned an unexpected response") from exc
+
+    async def parse_question_paper(self, request: QuestionPaperParseRequest) -> GeneratedAssignmentDraft:
+        payload: dict[str, Any] = {
+            "course_id": _UNSCOPED_COURSE,
+            "paper_text": request.paper_text,
+            "total_marks": request.total_marks,
+            "title": request.title,
+            "course_materials": request.course_material,
+            "syllabus": request.syllabus,
+            "teacher_instructions": request.teacher_instructions,
+        }
+        raw = await self._post_engine("/v1/assignments/parse-paper", payload)
+        resolved_total = request.total_marks or max(
+            1,
+            round(
+                float(raw.get("total_marks") or sum(float(q.get("marks") or 1) for q in raw.get("questions", [])) or 10)
+            ),
+        )
+        try:
+            return map_engine_draft(
+                raw, resolved_total, grounded=bool((request.course_material or "").strip())
+            )
+        except (ValueError, KeyError, TypeError) as exc:
+            logger.error("AI Engine parse-paper response could not be mapped: %s", type(exc).__name__)
             raise AIGenerationError("AI Engine returned an unexpected response") from exc
 
 

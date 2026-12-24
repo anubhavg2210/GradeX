@@ -1,38 +1,47 @@
-import { useEffect, useState } from "react";
+import { useEffect, useState, type Dispatch, type SetStateAction } from "react";
 import { useNavigate, useParams } from "react-router-dom";
-import { ArrowLeft, Search } from "lucide-react";
-import { Badge, Button, Panel, StatusBadge } from "../../components/ui";
-import { IntegrationNotice } from "../../components/common/IntegrationNotice";
+import { ArrowLeft, Save, Search, XCircle } from "lucide-react";
+import { Badge, Button, Panel, StatusBadge, useToast } from "../../components/ui";
 import { formatDate } from "../../lib/utils";
 import { extractErrorMessage, submissionService, type BackendOCRDocumentResult, type BackendOCRProcessingStatus } from "../../services/api";
 import type { Submission } from "../../types/models";
 
 export function OCRReviewPage({
   submissions: rows,
+  setSubmissions,
 }: {
   submissions: Submission[];
-  setSubmissions: (subs: Submission[]) => void;
+  setSubmissions?: Dispatch<SetStateAction<Submission[]>>;
 }) {
   const { submissionId } = useParams();
   const navigate = useNavigate();
+  const toast = useToast();
   const submission = rows.find((item) => item.id === submissionId);
-  const backendOCRConnected = false;
   const [document, setDocument] = useState<BackendOCRDocumentResult | null>(null);
   const [processing, setProcessing] = useState<BackendOCRProcessingStatus | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const [retry, setRetry] = useState(0);
+  const [blockDrafts, setBlockDrafts] = useState<Record<string, string>>({});
+  const [pageDrafts, setPageDrafts] = useState<Record<string, string>>({});
+  const [saving, setSaving] = useState(false);
+  const [cancelling, setCancelling] = useState(false);
+
+  const hydrateDrafts = (doc: BackendOCRDocumentResult) => {
+    const blocks: Record<string, string> = {};
+    const pages: Record<string, string> = {};
+    for (const p of doc.pages) {
+      pages[String(p.page_number)] = p.full_text ?? "";
+      for (const b of p.text_blocks) {
+        blocks[b.block_id] = b.text ?? "";
+      }
+    }
+    setBlockDrafts(blocks);
+    setPageDrafts(pages);
+  };
 
   useEffect(() => {
     if (!submission) return;
-    if (backendOCRConnected) {
-      setDocument(null);
-      setProcessing(null);
-      setError("");
-      setLoading(false);
-      return;
-    }
-
     let active = true;
     setLoading(true);
     setError("");
@@ -42,8 +51,12 @@ export function OCRReviewPage({
       .getOcrResult(submission.id)
       .then((result) => {
         if (!active) return;
-        if ("pages" in result) setDocument(result);
-        else setProcessing(result);
+        if ("pages" in result) {
+          setDocument(result);
+          hydrateDrafts(result);
+        } else {
+          setProcessing(result);
+        }
       })
       .catch((reason: unknown) => {
         if (active) setError(extractErrorMessage(reason, "Could not load OCR results."));
@@ -55,7 +68,56 @@ export function OCRReviewPage({
     return () => {
       active = false;
     };
-  }, [backendOCRConnected, retry, submission?.id]);
+  }, [retry, submission?.id]);
+
+  const handleSaveCorrections = async () => {
+    if (!submission || !document) return;
+    const changedBlocks: Record<string, string> = {};
+    const changedPages: Record<string, string> = {};
+    for (const p of document.pages) {
+      const pKey = String(p.page_number);
+      if ((pageDrafts[pKey] ?? "") !== (p.full_text ?? "")) {
+        changedPages[pKey] = pageDrafts[pKey] ?? "";
+      }
+      for (const b of p.text_blocks) {
+        if ((blockDrafts[b.block_id] ?? "") !== (b.text ?? "")) {
+          changedBlocks[b.block_id] = blockDrafts[b.block_id] ?? "";
+        }
+      }
+    }
+    setSaving(true);
+    setError("");
+    try {
+      const updated = await submissionService.saveOcrCorrections(submission.id, {
+        block_corrections: changedBlocks,
+        page_texts: changedPages,
+      });
+      setDocument(updated);
+      hydrateDrafts(updated);
+      toast("Saved OCR text corrections. Future AI answer checks will use the updated text.");
+    } catch (err) {
+      setError(extractErrorMessage(err, "Could not save OCR corrections."));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleCancelOcr = async () => {
+    if (!submission) return;
+    setCancelling(true);
+    try {
+      await submissionService.cancelOcrJob(submission.id);
+      setSubmissions?.((curr) =>
+        curr.map((item) => (item.id === submission.id ? { ...item, state: "Under Review" } : item))
+      );
+      toast("OCR job cancelled.");
+      setRetry((v) => v + 1);
+    } catch (err) {
+      setError(extractErrorMessage(err, "Could not cancel the OCR job."));
+    } finally {
+      setCancelling(false);
+    }
+  };
 
   return (
     <>
@@ -63,16 +125,22 @@ export function OCRReviewPage({
         <div>
           <div className="eyebrow">MULTIMODAL OCR PIPELINE</div>
           <h1>OCR Extraction Review</h1>
-          <p className="page-subtitle">Review extracted text, region confidence, page order, and warnings from the OCR service.</p>
+          <p className="page-subtitle">Review and correct extracted text, region confidence, page order, and warnings from the OCR service.</p>
         </div>
         <div className="heading-actions">
-          <Button variant="secondary" onClick={() => navigate("/app/submissions")}>
+          <Button variant="secondary" onClick={() => navigate(`/app/grading/${submission?.id ?? ""}`)}>
             <ArrowLeft size={14} />
-            Back to queue
+            {submission ? "Back to grading" : "Back to queue"}
           </Button>
-          {submission && !backendOCRConnected && (
-            <Button variant="secondary" disabled={loading} onClick={() => setRetry((value) => value + 1)}>
+          {submission && (
+            <Button variant="secondary" disabled={loading || saving} onClick={() => setRetry((value) => value + 1)}>
               {loading ? "Refreshing…" : "Refresh OCR"}
+            </Button>
+          )}
+          {submission && document && (
+            <Button disabled={saving || loading} onClick={() => void handleSaveCorrections()}>
+              <Save size={14} />
+              {saving ? "Saving…" : "Save OCR Corrections"}
             </Button>
           )}
         </div>
@@ -80,20 +148,20 @@ export function OCRReviewPage({
 
       {submission ? (
         <div style={{ display: "grid", gap: "16px" }}>
-          {backendOCRConnected && (
-            <IntegrationNotice
-              title="OCR results are unavailable"
-              description="There is no processed OCR result for this submission."
-              tone="info"
-            />
-          )}
-          {error && <p role="alert" className="form-error">{error}</p>}
-          {loading && <p role="status">Loading OCR result…</p>}
+          {error && <p role="alert" className="answer-check-error">{error}</p>}
           {processing && (
-            <Panel style={{ padding: "20px" }}>
-              <h2>OCR processing</h2>
-              <p>{processing.message}</p>
-              <p>Stage: {processing.stage} · {processing.progress}%</p>
+            <Panel style={{ padding: "20px", display: "flex", justifyContent: "space-between", alignItems: "center", gap: "16px", flexWrap: "wrap" }}>
+              <div>
+                <h2>OCR processing</h2>
+                <p>{processing.message}</p>
+                <p>Stage: {processing.stage} · {processing.progress}%</p>
+              </div>
+              {["queued", "processing"].includes(processing.status) && (
+                <Button variant="secondary" disabled={cancelling} onClick={() => void handleCancelOcr()}>
+                  <XCircle size={14} />
+                  {cancelling ? "Cancelling…" : "Cancel OCR Job"}
+                </Button>
+              )}
             </Panel>
           )}
           <Panel style={{ padding: "20px" }}>
@@ -105,17 +173,7 @@ export function OCRReviewPage({
               <StatusBadge status={document?.status ?? submission.ocr.state} />
             </div>
 
-            {backendOCRConnected ? (
-              <>
-                {submission.ocr.confidence !== null && (
-                  <div style={{ margin: "14px 0" }}>
-                    <Badge tone="sage">Confidence: {Math.round(submission.ocr.confidence * 100)}%</Badge>
-                  </div>
-                )}
-                <h4 style={{ margin: "16px 0 8px", fontSize: "12px" }}>Extracted text:</h4>
-                <div className="ocr-box">{submission.ocr.extractedText || "No OCR text has been recorded."}</div>
-              </>
-            ) : document ? (
+            {document ? (
               <>
                 <p>
                   Processed {document.processing_summary.processed_pages} of {document.processing_summary.total_pages} pages
@@ -130,10 +188,21 @@ export function OCRReviewPage({
                     {page.warnings.map((warning, index) => (
                       <p role="status" key={`page-${page.page_number}-${index}`}>{warning}</p>
                     ))}
-                    <div className="ocr-box">{page.full_text || "No text extracted for this page."}</div>
+                    <div className="field-block" style={{ marginBottom: "12px" }}>
+                      <label htmlFor={`ocr-page-${page.page_number}`}>Page {page.page_number} transcript (editable)</label>
+                      <textarea
+                        id={`ocr-page-${page.page_number}`}
+                        rows={5}
+                        value={pageDrafts[String(page.page_number)] ?? page.full_text ?? ""}
+                        onChange={(e) =>
+                          setPageDrafts((curr) => ({ ...curr, [String(page.page_number)]: e.target.value }))
+                        }
+                        style={{ width: "100%", fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace", fontSize: "12px" }}
+                      />
+                    </div>
                     {page.text_blocks.map((block) => (
                       <div key={block.block_id} style={{ borderBottom: "1px solid #E7EBE3", padding: "10px 0" }}>
-                        <div style={{ display: "flex", gap: "8px", flexWrap: "wrap" }}>
+                        <div style={{ display: "flex", gap: "8px", flexWrap: "wrap", marginBottom: "6px" }}>
                           <Badge tone="ink">Region {block.sequence} · {block.type}</Badge>
                           {block.confidence !== null && (
                             <Badge tone={block.confidence < 0.6 ? "gold" : "sage"}>
@@ -145,14 +214,27 @@ export function OCRReviewPage({
                             {block.bounding_box.y2})
                           </small>
                         </div>
-                        <p>{block.text || "Unreadable or empty region."}</p>
+                        <textarea
+                          rows={block.metadata?.content_type === "code" ? 5 : 2}
+                          value={blockDrafts[block.block_id] ?? block.text ?? ""}
+                          onChange={(e) =>
+                            setBlockDrafts((curr) => ({ ...curr, [block.block_id]: e.target.value }))
+                          }
+                          style={{
+                            width: "100%",
+                            fontSize: "13px",
+                            fontFamily: block.metadata?.content_type === "code"
+                              ? "ui-monospace, SFMono-Regular, Menlo, monospace"
+                              : undefined,
+                          }}
+                        />
                         {block.warnings.map((warning, index) => (
                           <p role="status" key={`${block.block_id}-${index}`}>{warning}</p>
                         ))}
                       </div>
                     ))}
                     {page.math_blocks.map((block, index) => (
-                      <div key={`${page.page_number}-math-${index}`}>
+                      <div key={`${page.page_number}-math-${index}`} style={{ padding: "8px 0" }}>
                         <p>Math region: {block.recognized_text || block.latex || "Unreadable"}</p>
                         {block.confidence !== null && <small>Confidence {Math.round(block.confidence * 100)}%</small>}
                         {block.requires_manual_review && <p role="status">Requires teacher review.</p>}

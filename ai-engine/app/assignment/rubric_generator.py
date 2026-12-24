@@ -51,6 +51,8 @@ class RubricGenerator:
         course_context: str,
         model_answer: Optional[str] = None,
         grounded: bool = True,
+        rulebook: Optional[str] = None,
+        syllabus: Optional[str] = None,
     ) -> Rubric:
         """Generate a structured marking rubric for a subjective question.
 
@@ -82,7 +84,12 @@ class RubricGenerator:
         prompt = f"""### QUESTION (Max Marks: {max_marks}):
 {question_text}
 {model_answer_section}
-{material_section}
+{material_section}"""
+        if rulebook and rulebook.strip():
+            prompt += f"\n\n### TEACHER GRADING RULEBOOK (MANDATORY):\n{rulebook.strip()}"
+        if syllabus and syllabus.strip():
+            prompt += f"\n\n### COURSE SYLLABUS SCOPE:\n{syllabus.strip()}"
+        prompt += f"""
 
 Generate a clear, objective marking rubric for grading this subjective question.
 Requirements:
@@ -173,11 +180,14 @@ Requirements:
 
                 for i, c in enumerate(criteria):
                     if i == len(criteria) - 1:
-                        # Final item takes the exact remainder
-                        final_marks = max(0.01, round(target_total - running_sum, 2))
+                        # Final item takes the exact remainder without overshooting target_total
+                        final_marks = max(0.0, round(target_total - running_sum, 2))
                         adjusted.append(c.model_copy(update={"max_marks": final_marks}))
                     else:
+                        remaining_items = len(criteria) - 1 - i
+                        max_allowed = max(0.0, round(target_total - running_sum - 0.01 * remaining_items, 2))
                         scaled_mark = max(floor, round(c.max_marks * scale, 2))
+                        scaled_mark = min(scaled_mark, max_allowed)
                         running_sum += scaled_mark
                         adjusted.append(c.model_copy(update={"max_marks": scaled_mark}))
                 return adjusted

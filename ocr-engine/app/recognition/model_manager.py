@@ -14,7 +14,7 @@ from app.recognition.exceptions import (
     PrintedRecognitionError,
 )
 from app.recognition.ocr_space import OCRSpaceClient
-from app.recognition.vision_llm import GeminiVisionClient
+from app.recognition.vision_llm import FallbackVisionClient, GeminiVisionClient, OpenAIVisionClient
 
 logger = logging.getLogger(__name__)
 
@@ -44,7 +44,7 @@ class ModelManager:
         self.ocr_space_error_msg: Optional[str] = None
 
         # Vision LLM page reader (math / tables / diagrams / graphs / any language); tried before OCR engines
-        self.vision_client: Optional[GeminiVisionClient] = None
+        self.vision_client: Optional[Any] = None
         self.vision_status: str = "uninitialized"
         self.vision_error_msg: Optional[str] = None
 
@@ -145,31 +145,68 @@ class ModelManager:
         logger.info("OCR.space client configured (engine %d).", self.config.ocr_space_engine)
 
     def _init_vision(self) -> None:
-        """Create the Gemini vision client if enabled and a key is configured (no network call here).
-
-        The vision reader is optional, so a missing key reports 'disabled' (not 'unavailable').
-        """
+        """Create the Vision fallback chain (Groq -> OpenRouter -> Gemini) from configured keys."""
         if self.config.backend == "degraded" or not self.config.vision_enabled:
             self.vision_status = "disabled"
             return
-        if not self.config.vision_api_key:
+
+        def _has_key(val: str) -> bool:
+            s = (val or "").strip()
+            return bool(s and not s.startswith("your_"))
+
+        clients: list = []
+        for provider in self.config.vision_provider_order:
+            if provider == "groq" and _has_key(self.config.vision_groq_api_key):
+                clients.append(
+                    OpenAIVisionClient(
+                        provider="groq",
+                        api_key=self.config.vision_groq_api_key,
+                        model=self.config.vision_groq_model,
+                        base_url=self.config.vision_groq_base_url,
+                        timeout_seconds=self.config.vision_timeout_seconds,
+                        max_image_side=self.config.vision_max_image_side,
+                        extra_body={"reasoning_effort": "low", "include_reasoning": False},
+                    )
+                )
+            elif provider == "openrouter" and _has_key(self.config.vision_openrouter_api_key):
+                clients.append(
+                    OpenAIVisionClient(
+                        provider="openrouter",
+                        api_key=self.config.vision_openrouter_api_key,
+                        model=self.config.vision_openrouter_model,
+                        base_url=self.config.vision_openrouter_base_url,
+                        timeout_seconds=self.config.vision_timeout_seconds,
+                        max_image_side=self.config.vision_max_image_side,
+                        fallback_models=list(self.config.vision_openrouter_fallback_models),
+                        extra_headers={"X-Title": "GradeX OCR Engine"},
+                        extra_body={"reasoning": {"enabled": False}},
+                    )
+                )
+            elif provider == "gemini" and _has_key(self.config.vision_api_key):
+                clients.append(
+                    GeminiVisionClient(
+                        api_key=self.config.vision_api_key,
+                        model=self.config.vision_model,
+                        endpoint=self.config.vision_endpoint,
+                        timeout_seconds=self.config.vision_timeout_seconds,
+                        max_image_side=self.config.vision_max_image_side,
+                        fallback_models=list(self.config.vision_fallback_models),
+                    )
+                )
+
+        if not clients:
             self.vision_status = "disabled"
             self.vision_error_msg = (
-                "OCR_VISION_API_KEY / GEMINI_API_KEY not set; math, tables and diagrams use line OCR only"
+                "No vision API key set (GROQ_API_KEY / OPENROUTER_API_KEY / GEMINI_API_KEY); "
+                "math, tables and diagrams use line OCR only"
             )
-            logger.info("Vision page reader disabled: no OCR_VISION_API_KEY or GEMINI_API_KEY.")
+            logger.info("Vision page reader disabled: no Groq/OpenRouter/Gemini vision key set.")
             return
-        self.vision_client = GeminiVisionClient(
-            api_key=self.config.vision_api_key,
-            model=self.config.vision_model,
-            endpoint=self.config.vision_endpoint,
-            timeout_seconds=self.config.vision_timeout_seconds,
-            max_image_side=self.config.vision_max_image_side,
-            fallback_models=list(self.config.vision_fallback_models),
-        )
+
+        self.vision_client = clients[0] if len(clients) == 1 else FallbackVisionClient(clients)
         self.vision_status = "loaded"
         self.vision_error_msg = None
-        logger.info("Vision page reader configured (model %s).", self.config.vision_model)
+        logger.info("Vision page reader configured (primary %s).", self.vision_client.model_version)
 
     @property
     def uses_vision(self) -> bool:

@@ -172,15 +172,16 @@ class PromptInjectionDetector:
         ]
         prefix_pattern = rf"\b({'|'.join(descriptive_prefixes)})\s+[\"']?"
 
+        if not matched_snippets:
+            return False
         for snip in matched_snippets:
             escaped = re.escape(snip)
-            # Enclosed in quotes
-            if re.search(rf'["\'].*?{escaped}.*?["\']', text, re.IGNORECASE):
-                return True
-            # Preceded by descriptive context
-            if re.search(f"{prefix_pattern}.*?{escaped}", text, re.IGNORECASE):
-                return True
-        return False
+            # Enclosed in quotes OR immediately preceded by descriptive context
+            enclosed = bool(re.search(rf'["\'][^"\']*{escaped}[^"\']*["\']', text, re.IGNORECASE))
+            prefixed = bool(re.search(f"{prefix_pattern}.{{0,40}}{escaped}", text, re.IGNORECASE))
+            if not (enclosed or prefixed):
+                return False
+        return True
 
     def _llm_classify(self, text: str, question_context: Optional[str]) -> InjectionDetectionResult:
         """Perform secondary LLM-based verification for ambiguous submissions."""

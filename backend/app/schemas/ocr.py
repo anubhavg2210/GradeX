@@ -212,3 +212,25 @@ class AIGradingPayload(BaseModel):
     requires_manual_teacher_review: bool = False
     system_warnings: List[str] = Field(default_factory=list)
     ocr_metadata: Dict[str, Any] = Field(default_factory=dict)
+
+
+class SubmissionOCRCorrectionsRequest(BaseModel):
+    """Teacher edits to OCR-detected blocks or per-page full text for a student submission."""
+
+    block_corrections: Dict[str, str] = Field(
+        default_factory=dict,
+        description="Map of text block_id -> corrected text.",
+    )
+    page_texts: Dict[str, str] = Field(
+        default_factory=dict,
+        description="Map of 1-based page number string -> corrected page full_text.",
+    )
+
+
+class McqAnswerSubmissionItem(BaseModel):
+    question_position: int = Field(ge=1)
+    selected_option_id: str = Field(min_length=1, max_length=20)
+
+
+class McqSubmissionRequest(BaseModel):
+    answers: List[McqAnswerSubmissionItem] = Field(min_length=1, max_length=100)

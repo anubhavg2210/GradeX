@@ -21,7 +21,11 @@ export function SubmissionsPage({ submissions: rows }: { submissions: Submission
     const matchesText = `${person} ${
       assignmentList.find((assignment) => assignment.id === item.assignmentId)?.title ?? ""
     }`.toLowerCase().includes(query.toLowerCase());
-    const matchesFilter = filter === "All" || item.state === filter;
+    const matchesFilter =
+      filter === "All" ||
+      (filter === "Published"
+        ? item.state === "Published"
+        : ["Submitted", "In Progress", "Under Review", "Graded"].includes(item.state));
     return matchesText && matchesFilter;
   });
 
@@ -41,7 +45,7 @@ export function SubmissionsPage({ submissions: rows }: { submissions: Submission
 
       <div className="toolbar">
         <div className="segmented">
-          {["All", "Submitted", "Under Review", "Graded"].map((f) => (
+          {["All", "In Progress", "Published"].map((f) => (
             <button
               key={f}
               className={filter === f ? "segment active" : "segment"}

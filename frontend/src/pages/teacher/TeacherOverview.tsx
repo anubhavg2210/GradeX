@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import {
-  Activity, ArrowRight, BookOpen, CheckCircle2, ChevronRight, FileText,
+  Activity, ArrowRight, BookOpen, CheckCircle2, ChevronRight, Copy, FileText,
   MessageSquareWarning, Plus, ScanText, ShieldAlert, ShieldCheck, Sparkles, Users,
 } from "lucide-react";
 import { useAppState } from "../../App";
@@ -35,6 +35,7 @@ function ReviewSummary() {
     { tab: "ocr", label: "OCR review", hint: "OCR failed or low OCR confidence", icon: ScanText, count: queue?.ocr.length },
     { tab: "trust", label: "Low trust score", hint: "AI grades that need a check", icon: ShieldAlert, count: queue?.low_trust.length },
     { tab: "requests", label: "Student requests", hint: "Students asking for a re-check", icon: MessageSquareWarning, count: queue?.student_requests.length },
+    { tab: "copying", label: "Possible copying", hint: "Similar student submissions", icon: Copy, count: queue?.copying?.length },
   ];
 
   return (

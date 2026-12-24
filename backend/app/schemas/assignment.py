@@ -86,6 +86,8 @@ class SubjectiveQuestion(_StrictModel):
     expected_answer: Annotated[
         str | None, Field(max_length=20000, description="Teacher/grading only.")
     ] = None
+    extra_marks_policy: Literal["none", "bonus"] = "none"
+    extra_marks_cap: Annotated[Decimal, Field(ge=0, le=100, decimal_places=2)] = Decimal(0)
 
 
 Question = Annotated[McqQuestion | SubjectiveQuestion, Field(discriminator="type")]
@@ -111,6 +113,11 @@ class AssignmentContent(_StrictModel):
     )
     total_marks: Marks
     questions: Annotated[list[Question], Field(max_length=MAX_QUESTIONS)] = []
+    syllabus_text: Annotated[str | None, Field(max_length=60_000)] = None
+    rulebook_text: Annotated[str | None, Field(max_length=60_000)] = None
+    question_mode: Literal["standard", "programming"] = "standard"
+    programming_language: Annotated[str | None, Field(max_length=60)] = None
+    allow_out_of_notes: bool = False
 
     @field_validator("due_at")
     @classmethod
@@ -147,6 +154,11 @@ class AssignmentUpdate(_StrictModel):
     due_at: AwareDatetime | None = None
     total_marks: Marks | None = None
     questions: Annotated[list[Question], Field(max_length=MAX_QUESTIONS)] | None = None
+    syllabus_text: Annotated[str | None, Field(max_length=60_000)] = None
+    rulebook_text: Annotated[str | None, Field(max_length=60_000)] = None
+    question_mode: Literal["standard", "programming"] | None = None
+    programming_language: Annotated[str | None, Field(max_length=60)] = None
+    allow_out_of_notes: bool | None = None
 
     @model_validator(mode="after")
     def _reject_null_required_fields(self) -> "AssignmentUpdate":
@@ -186,6 +198,11 @@ class AssignmentTeacherResponse(BaseModel):
     questions: list[
         Annotated[McqQuestionTeacherView | SubjectiveQuestionTeacherView, Field(discriminator="type")]
     ]
+    syllabus_text: str | None = None
+    rulebook_text: str | None = None
+    question_mode: Literal["standard", "programming"] = "standard"
+    programming_language: str | None = None
+    allow_out_of_notes: bool = False
 
 
 # --------------------------------------------------------------------------
@@ -228,3 +245,5 @@ class AssignmentStudentResponse(BaseModel):
     questions: list[
         Annotated[McqQuestionStudentView | SubjectiveQuestionStudentView, Field(discriminator="type")]
     ]
+    question_mode: Literal["standard", "programming"] = "standard"
+    programming_language: str | None = None

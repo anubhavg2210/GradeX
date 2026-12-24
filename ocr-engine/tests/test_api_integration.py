@@ -36,7 +36,6 @@ from fastapi.testclient import TestClient
 from app.api.app import create_app
 from app.api.config import APIConfig
 from app.api.schemas import OCRDocumentResult
-from app.integration.backend_client import TrustGradeOCRClient
 from app.jobs.job_manager import JobManager
 from app.jobs.job_store import JobStore
 

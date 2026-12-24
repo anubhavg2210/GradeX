@@ -143,6 +143,11 @@ def teacher_view(record: AssignmentRecord) -> AssignmentTeacherResponse:
         due_at=content.due_at,
         total_marks=content.total_marks,
         questions=questions,
+        syllabus_text=content.syllabus_text,
+        rulebook_text=content.rulebook_text,
+        question_mode=content.question_mode,
+        programming_language=content.programming_language,
+        allow_out_of_notes=content.allow_out_of_notes,
     )
 
 
@@ -177,6 +182,8 @@ def student_view(record: AssignmentRecord) -> AssignmentStudentResponse:
         due_at=content.due_at,
         total_marks=content.total_marks,
         questions=questions,
+        question_mode=content.question_mode,
+        programming_language=content.programming_language,
     )
 
 

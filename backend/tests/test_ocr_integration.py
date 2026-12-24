@@ -1077,3 +1077,93 @@ async def test_slow_database_calls_do_not_serialize_concurrent_requests():
     elapsed = time.perf_counter() - started
 
     assert elapsed < 0.5, f"requests ran one after another ({elapsed:.2f}s): DB calls are blocking the event loop"
+
+
+@pytest.mark.parametrize("lifecycle_status", ["published", "graded", "under_review", "late_pending", "late_accepted"])
+def test_get_submission_status_does_not_overwrite_lifecycle_status_with_ocr(
+    setup_app, submission_repo, make_user, lifecycle_status
+):
+    sid = uuid4()
+    student_id, student_headers = make_user("student")
+    now = datetime.now(UTC).isoformat()
+    submission_repo.records[sid] = SubmissionRecord(
+        id=sid,
+        assignment_id=uuid4(),
+        student_id=student_id,
+        filename="answer.pdf",
+        ocr_job_id="job-123",
+        status=lifecycle_status,
+        created_at=now,
+        updated_at=now,
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "job_id": "job-123",
+                "submission_id": str(sid),
+                "status": "completed",
+                "stage": "done",
+                "progress": 100,
+                "created_at": now,
+                "updated_at": now,
+                "warnings": [],
+            },
+        )
+
+    client = setup_app(create_mock_transport_client(handler))
+    resp = client.get(f"/api/v1/submissions/{sid}/status", headers=student_headers)
+    assert resp.status_code == 200
+    assert resp.json()["status"] == lifecycle_status
+    assert submission_repo.records[sid].status == lifecycle_status
+
+
+def test_submission_pdf_storage_and_signed_url_access(setup_app, assignment_repo, submission_repo, make_user):
+    teacher_id, _ = make_user("teacher")
+    student_id, student_headers = make_user("student")
+    _, other_student_headers = make_user("student")
+    assignment_id = assignment_repo.add(teacher_id).id
+
+    uploaded: dict[str, bytes] = {}
+    submission_repo.upload_pdf = lambda path, data, *, access_token: uploaded.__setitem__(path, data)
+    submission_repo.set_pdf_path = lambda sid, path, *, access_token: submission_repo.records.__setitem__(
+        sid, submission_repo.records[sid].model_copy(update={"pdf_path": path})
+    )
+    submission_repo.get_pdf_signed_url = lambda path, *, access_token: f"https://storage.example/{path}?sig=ok"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        now = datetime.now(UTC).isoformat()
+        return httpx.Response(
+            202 if request.method == "POST" else 200,
+            json={
+                "job_id": "job-pdf-1",
+                "submission_id": "sub",
+                "status": "queued",
+                "stage": "queued",
+                "progress": 0,
+                "created_at": now,
+                "updated_at": now,
+                "warnings": [],
+            },
+        )
+
+    client = setup_app(create_mock_transport_client(handler))
+    up = client.post(
+        f"/api/v1/assignments/{assignment_id}/submissions",
+        headers=student_headers,
+        files={"file": ("My Answers.pdf", b"%PDF-1.4 content", "application/pdf")},
+    )
+    assert up.status_code == 201
+    sid = up.json()["submission_id"]
+    assert len(uploaded) == 1
+    stored_path = next(iter(uploaded))
+    assert stored_path.startswith(f"{student_id}/{sid}/")
+    assert stored_path.endswith("/My_Answers.pdf")
+
+    pdf_resp = client.get(f"/api/v1/submissions/{sid}/pdf", headers=student_headers)
+    assert pdf_resp.status_code == 200
+    assert pdf_resp.json()["url"] == f"https://storage.example/{stored_path}?sig=ok"
+
+    forbidden = client.get(f"/api/v1/submissions/{sid}/pdf", headers=other_student_headers)
+    assert forbidden.status_code == 404

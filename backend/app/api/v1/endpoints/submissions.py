@@ -39,10 +39,12 @@ from app.schemas.grading import (
     LateDecisionRequest,
     PublishedGradeResponse,
 )
-from app.schemas.integrity import IntegrityReport
+from app.schemas.integrity import IntegrityDismissalRecord, IntegrityDismissalRequest, IntegrityReport
 from app.schemas.ocr import (
     JobStatusResponse,
+    McqSubmissionRequest,
     OCRDocumentResult,
+    SubmissionOCRCorrectionsRequest,
     SubmissionOCRStatusResponse,
 )
 from app.services.assignment_service import (
@@ -90,22 +92,23 @@ AnyUser = Annotated[CurrentUser, Depends(require_authenticated_user)]
 AccessToken = Annotated[str, Depends(get_bearer_token)]
 
 
-def get_submission_service(
-    repo: Annotated[SubmissionRepository, Depends(get_submission_repository)],
-    assignment_service: Annotated[AssignmentService, Depends(get_assignment_service)],
-    ocr_client=Depends(get_ocr_client),
-) -> SubmissionService:
-    return SubmissionService(repo, assignment_service, ocr_client)
-
-
-Service = Annotated[SubmissionService, Depends(get_submission_service)]
-
-
 def get_grading_status_repository():
     """grading_results reader for the submission list (overridable in tests)."""
     from app.database.grading_repository import SupabaseGradingRepository
 
     return SupabaseGradingRepository()
+
+
+def get_submission_service(
+    repo: Annotated[SubmissionRepository, Depends(get_submission_repository)],
+    assignment_service: Annotated[AssignmentService, Depends(get_assignment_service)],
+    ocr_client=Depends(get_ocr_client),
+    grading_repo: Annotated[Any, Depends(get_grading_status_repository)] = None,
+) -> SubmissionService:
+    return SubmissionService(repo, assignment_service, ocr_client, grading_repo=grading_repo)
+
+
+Service = Annotated[SubmissionService, Depends(get_submission_service)]
 
 
 def _grading_statuses(user: CurrentUser, records: list, repo: Any, access_token: str) -> dict[UUID, str]:
@@ -193,6 +196,47 @@ async def submit_assignment(
             assignment_id=assignment_id,
             filename=filename,
             file_bytes=content,
+            access_token=token,
+        )
+        result = await service.get_submission_status(student, record.id, access_token=token)
+    except Exception as exc:
+        _handle_error(exc)
+    background.add_task(
+        notifications.notify_submission_received,
+        student,
+        assignment_id=assignment_id,
+        submission_id=record.id,
+        late=bool(getattr(result, "late_status", None) or record.late_status),
+        access_token=token,
+    )
+    return result
+
+
+@router.post(
+    "/assignments/{assignment_id}/submissions/mcq",
+    status_code=status.HTTP_201_CREATED,
+    response_model=SubmissionOCRStatusResponse,
+    summary="Submit online MCQ answers (students only)",
+    description=(
+        "Enrolled students submit selected options for an MCQ-only assignment without uploading a PDF. "
+        "Stored directly in submissions and submission_answers."
+    ),
+    responses=ERROR_RESPONSES,
+)
+async def submit_assignment_mcq(
+    assignment_id: UUID,
+    body: McqSubmissionRequest,
+    student: StudentUser,
+    token: AccessToken,
+    service: Service,
+    notifications: Notifications,
+    background: BackgroundTasks,
+) -> SubmissionOCRStatusResponse:
+    try:
+        record = await service.submit_assignment_mcq(
+            student=student,
+            assignment_id=assignment_id,
+            answers=[a.model_dump() for a in body.answers],
             access_token=token,
         )
         result = await service.get_submission_status(student, record.id, access_token=token)
@@ -299,6 +343,27 @@ async def decide_late_submission(
 
 
 @router.get(
+    "/submissions/{submission_id}/pdf",
+    summary="Signed URL for a submission's uploaded PDF",
+    description=(
+        "Owning student or owning teacher. Returns a short-lived signed URL for the original PDF "
+        "stored in Supabase Storage (`student-submissions`)."
+    ),
+    responses=ERROR_RESPONSES,
+)
+async def get_submission_pdf(
+    submission_id: UUID,
+    user: AnyUser,
+    token: AccessToken,
+    service: Service,
+) -> dict:
+    try:
+        return await service.get_submission_pdf_url(user, submission_id, access_token=token)
+    except Exception as exc:
+        _handle_error(exc)
+
+
+@router.get(
     "/submissions/{submission_id}/status",
     response_model=SubmissionOCRStatusResponse,
     summary="Get submission status and OCR progress",
@@ -352,6 +417,32 @@ async def get_submission_ocr_result(
         _handle_error(exc)
 
 
+@router.put(
+    "/submissions/{submission_id}/ocr-corrections",
+    response_model=OCRDocumentResult,
+    summary="Save teacher OCR text corrections for a student submission",
+    description="Teacher-only. Stores corrected block texts or page texts and applies them immediately to OCR & AI grading.",
+    responses=ERROR_RESPONSES,
+)
+async def save_submission_ocr_corrections(
+    submission_id: UUID,
+    body: SubmissionOCRCorrectionsRequest,
+    teacher: TeacherUser,
+    token: AccessToken,
+    service: Service,
+) -> OCRDocumentResult:
+    try:
+        return await service.save_ocr_corrections(
+            teacher,
+            submission_id,
+            body.block_corrections,
+            body.page_texts,
+            access_token=token,
+        )
+    except Exception as exc:
+        _handle_error(exc)
+
+
 @router.get(
     "/submissions/{submission_id}/integrity",
     response_model=IntegrityReport,
@@ -370,6 +461,36 @@ async def get_submission_integrity(
 ) -> IntegrityReport:
     try:
         return await service.analyze_submission_integrity(teacher, submission_id, access_token=token)
+    except Exception as exc:
+        _handle_error(exc)
+
+
+@router.put(
+    "/submissions/{submission_id}/integrity/dismiss",
+    response_model=dict[str, IntegrityDismissalRecord],
+    summary="Dismiss or restore an integrity signal on a submission (teacher only)",
+    description=(
+        "Owning teacher only. Records whether an automated integrity signal (similarity, handwriting, "
+        "ai_writing, ai_origin) has been reviewed and dismissed, with an optional teacher note."
+    ),
+    responses=ERROR_RESPONSES,
+)
+async def dismiss_submission_integrity_signal(
+    submission_id: UUID,
+    body: IntegrityDismissalRequest,
+    teacher: TeacherUser,
+    token: AccessToken,
+    service: Service,
+) -> dict[str, IntegrityDismissalRecord]:
+    try:
+        return await service.dismiss_integrity_signal(
+            teacher,
+            submission_id,
+            body.signal_key,
+            body.dismissed,
+            body.note,
+            access_token=token,
+        )
     except Exception as exc:
         _handle_error(exc)
 
@@ -484,7 +605,13 @@ async def save_grading_corrections(
     grading: Grading,
 ) -> list[GradingCorrection]:
     try:
-        return await grading.save_corrections(teacher, submission_id, body.corrections, access_token=token)
+        return await grading.save_corrections(
+            teacher,
+            submission_id,
+            body.corrections,
+            access_token=token,
+            recheck_unapproved=body.recheck_unapproved,
+        )
     except Exception as exc:
         _handle_grading_error(exc)
 

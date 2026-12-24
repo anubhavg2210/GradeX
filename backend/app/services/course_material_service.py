@@ -16,6 +16,8 @@ import logging
 import re
 import zipfile
 from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
 from xml.etree import ElementTree
 
 logger = logging.getLogger(__name__)
@@ -30,6 +32,7 @@ _MAX_XML_PART_BYTES = 30 * 1024 * 1024
 _MAX_ZIP_TOTAL_BYTES = 150 * 1024 * 1024
 
 SUPPORTED_EXTENSIONS = {"pdf", "docx", "pptx", "txt", "md"}
+IMAGE_EXTENSIONS = {"png", "jpg", "jpeg", "webp"}
 
 _W_NS = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 _A_NS = "{http://schemas.openxmlformats.org/drawingml/2006/main}"
@@ -236,14 +239,103 @@ class ExtractedPages:
     needs_ocr: bool = False  # PDF without a text layer (e.g. a scan): send it to the OCR service
 
 
-def extract_course_material_pages(filename: str, data: bytes) -> ExtractedPages:
+def image_bytes_to_pdf(filename: str, data: bytes) -> tuple[bytes, str]:
+    """Wrap an uploaded PNG/JPG/WebP image into a single-page PDF for OCR."""
+    ext = Path(filename or "page.png").suffix.lower().lstrip(".")
+    if ext not in IMAGE_EXTENSIONS:
+        raise MaterialExtractionError("unsupported_type", "Unsupported image file type.")
+    if not data:
+        raise MaterialExtractionError("empty_file", "The file is empty.")
+    if len(data) > MAX_FILE_BYTES:
+        raise MaterialExtractionError("file_too_large", "The file is larger than 25 MB.")
+    try:
+        import pymupdf
+
+        img_doc = pymupdf.open(stream=data, filetype=ext)
+        pdf_bytes = img_doc.convert_to_pdf()
+        img_doc.close()
+        if not pdf_bytes.startswith(b"%PDF-"):
+            raise ValueError("Invalid PDF conversion")
+        stem = Path(filename or "page").stem or "page"
+        return pdf_bytes, f"{stem}.pdf"
+    except MaterialExtractionError:
+        raise
+    except Exception as exc:
+        logger.warning("Could not convert image %s to PDF: %s", filename, exc)
+        raise MaterialExtractionError("invalid_file", "Could not read the uploaded image file.") from exc
+
+
+async def extract_material_with_ocr(
+    filename: str,
+    data: bytes,
+    ocr_client: Any = None,
+) -> ExtractedMaterial:
+    """Extract text from typed docs (PDF/DOCX/PPTX/TXT/MD) or handwritten PDFs/photos via OCR."""
+    name = (filename or "material").strip()[:255] or "material"
+    ext = name.rsplit(".", 1)[-1].lower() if "." in name else ""
+
+    if ext in IMAGE_EXTENSIONS:
+        if ocr_client is None:
+            raise MaterialExtractionError("ocr_unavailable", "OCR service is needed to read handwritten/image files.")
+        pdf_bytes, pdf_name = image_bytes_to_pdf(name, data)
+        job = await ocr_client.submit_pdf(pdf_bytes, filename=pdf_name)
+        doc = await ocr_client.poll_until_complete(job.job_id)
+        raw = "\n\n".join(
+            p.full_text.strip()
+            for p in sorted(doc.pages, key=lambda pg: pg.page_number)
+            if p.full_text and p.full_text.strip()
+        )
+        text = _normalise(raw)
+        if len(text) < 5:
+            raise MaterialExtractionError("no_text", "OCR could not read text from this image.")
+        truncated = len(text) > MAX_MATERIAL_CHARS
+        if truncated:
+            text = text[:MAX_MATERIAL_CHARS].rstrip()
+        return ExtractedMaterial(filename=name, text=text, characters=len(text), truncated=truncated, pages=len(doc.pages) or 1)
+
+    try:
+        return extract_course_material(name, data)
+    except MaterialExtractionError as exc:
+        if exc.code == "no_text" and ext == "pdf" and ocr_client is not None:
+            try:
+                job = await ocr_client.submit_pdf(data, filename=name)
+                doc = await ocr_client.poll_until_complete(job.job_id)
+                raw = "\n\n".join(
+                    p.full_text.strip()
+                    for p in sorted(doc.pages, key=lambda pg: pg.page_number)
+                    if p.full_text and p.full_text.strip()
+                )
+                text = _normalise(raw)
+                if len(text) >= 10:
+                    truncated = len(text) > MAX_MATERIAL_CHARS
+                    if truncated:
+                        text = text[:MAX_MATERIAL_CHARS].rstrip()
+                    return ExtractedMaterial(
+                        filename=name,
+                        text=text,
+                        characters=len(text),
+                        truncated=truncated,
+                        pages=len(doc.pages) or None,
+                    )
+            except Exception as ocr_exc:
+                logger.warning("Scanned PDF OCR fallback failed for %s: %s", name, type(ocr_exc).__name__)
+        raise
+
+
+def extract_course_material_pages(filename: str, data: bytes, *, allow_images: bool = False) -> ExtractedPages:
     """Like ``extract_course_material`` but keeps page numbers for evidence citations.
 
-    A PDF with no selectable text is returned with ``needs_ocr=True`` instead of failing, so the
-    caller can run it through the OCR service.
+    A PDF with no selectable text (or an image when ``allow_images=True``) is returned with
+    ``needs_ocr=True`` instead of failing, so the caller can run it through the OCR service.
     """
     name = (filename or "material").strip()[:255] or "material"
     extension = name.rsplit(".", 1)[-1].lower() if "." in name else ""
+    if allow_images and extension in IMAGE_EXTENSIONS:
+        if not data:
+            raise MaterialExtractionError("empty_file", "The file is empty.")
+        if len(data) > MAX_FILE_BYTES:
+            raise MaterialExtractionError("file_too_large", "The file is larger than 25 MB.")
+        return ExtractedPages(filename=name, pages=[], page_count=1, needs_ocr=True)
     if extension not in SUPPORTED_EXTENSIONS:
         raise MaterialExtractionError(
             "unsupported_type", "Unsupported file type. Upload a PDF, DOCX, PPTX or TXT file."

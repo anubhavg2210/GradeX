@@ -65,6 +65,23 @@ class AssignmentQuestionRecord(BaseModel):
     options: Optional[List[Dict[str, Any]]] = None
 
 
+def _assignment_content_from_row(
+    row: dict[str, Any], questions: list[Any], *, include_teacher_policies: bool
+) -> AssignmentContent:
+    return AssignmentContent(
+        title=row["title"],
+        instructions=row.get("description"),
+        due_at=datetime.fromisoformat(row["due_at"]),
+        total_marks=Decimal(str(row["total_marks"])),
+        questions=questions,
+        syllabus_text=row.get("syllabus_text") if include_teacher_policies else None,
+        rulebook_text=row.get("rulebook_text") if include_teacher_policies else None,
+        question_mode=row.get("question_mode") or "standard",
+        programming_language=row.get("programming_language"),
+        allow_out_of_notes=bool(row.get("allow_out_of_notes")) if include_teacher_policies else False,
+    )
+
+
 def _db_marks(value: Decimal) -> int | float:
     """`total_marks`/`marks` are integer columns; send whole numbers as ints so Postgres accepts them.
 
@@ -119,6 +136,11 @@ class SupabaseAssignmentRepository:
                 "due_at": content.due_at.isoformat(),
                 "total_marks": _db_marks(content.total_marks),
                 "status": AssignmentStatus.DRAFT.value,
+                "syllabus_text": content.syllabus_text,
+                "rulebook_text": content.rulebook_text,
+                "question_mode": content.question_mode,
+                "programming_language": content.programming_language,
+                "allow_out_of_notes": content.allow_out_of_notes,
                 "created_at": now_str,
                 "updated_at": now_str,
             }
@@ -138,6 +160,8 @@ class SupabaseAssignmentRepository:
                     "options": [opt.model_dump() for opt in question.options]
                     if isinstance(question, McqQuestion)
                     else None,
+                    "extra_marks_policy": getattr(question, "extra_marks_policy", "none"),
+                    "extra_marks_cap": float(getattr(question, "extra_marks_cap", 0) or 0),
                     "created_at": now_str,
                 }
                 client.table("assignment_questions").insert(q_payload).execute()
@@ -173,7 +197,10 @@ class SupabaseAssignmentRepository:
         try:
             resp = (
                 client.table("assignments")
-                .select("id, teacher_id, course_id, title, description, due_at, total_marks, status")
+                .select(
+                    "id, teacher_id, course_id, title, description, due_at, total_marks, status, "
+                    "syllabus_text, rulebook_text, question_mode, programming_language, allow_out_of_notes"
+                )
                 .eq("id", str(assignment_id))
                 .execute()
             )
@@ -185,13 +212,7 @@ class SupabaseAssignmentRepository:
             # Fetch questions in position order
             questions = self._fetch_questions_with_keys(client, assignment_id)
 
-            content = AssignmentContent(
-                title=row["title"],
-                instructions=row.get("description"),
-                due_at=datetime.fromisoformat(row["due_at"]),
-                total_marks=Decimal(str(row["total_marks"])),
-                questions=questions,
-            )
+            content = _assignment_content_from_row(row, questions, include_teacher_policies=True)
 
             return AssignmentRecord(
                 id=UUID(str(row["id"])),
@@ -245,7 +266,10 @@ class SupabaseAssignmentRepository:
         try:
             resp = (
                 client.table("assignments")
-                .select("id, teacher_id, course_id, title, description, due_at, total_marks, status")
+                .select(
+                    "id, teacher_id, course_id, title, description, due_at, total_marks, status, "
+                    "syllabus_text, rulebook_text, question_mode, programming_language, allow_out_of_notes"
+                )
                 .eq("teacher_id", str(teacher_id))
                 .execute()
             )
@@ -258,13 +282,7 @@ class SupabaseAssignmentRepository:
             for row in rows:
                 assignment_id = UUID(str(row["id"]))
                 questions = questions_by_id.get(assignment_id, [])
-                content = AssignmentContent(
-                    title=row["title"],
-                    instructions=row.get("description"),
-                    due_at=datetime.fromisoformat(row["due_at"]),
-                    total_marks=Decimal(str(row["total_marks"])),
-                    questions=questions,
-                )
+                content = _assignment_content_from_row(row, questions, include_teacher_policies=True)
                 records.append(
                     AssignmentRecord(
                         id=assignment_id,
@@ -300,7 +318,7 @@ class SupabaseAssignmentRepository:
         try:
             resp = (
                 client.table("assignments")
-                .select("id, teacher_id, course_id, title, description, due_at, total_marks, status")
+                .select("id, teacher_id, course_id, title, description, due_at, total_marks, status, question_mode, programming_language")
                 .eq("id", str(assignment_id))
                 .eq("status", AssignmentStatus.PUBLISHED.value)
                 .execute()
@@ -318,6 +336,7 @@ class SupabaseAssignmentRepository:
                     .select("id")
                     .eq("course_id", str(course_id))
                     .eq("student_id", str(student_id))
+                    .eq("status", "active")
                     .execute()
                 )
                 if not enroll_resp.data:
@@ -326,13 +345,7 @@ class SupabaseAssignmentRepository:
             # Fetch questions WITHOUT answer keys
             questions = self._fetch_questions_student_safe(client, assignment_id)
 
-            content = AssignmentContent(
-                title=row["title"],
-                instructions=row.get("description"),
-                due_at=datetime.fromisoformat(row["due_at"]),
-                total_marks=Decimal(str(row["total_marks"])),
-                questions=questions,
-            )
+            content = _assignment_content_from_row(row, questions, include_teacher_policies=False)
 
             return AssignmentRecord(
                 id=UUID(str(row["id"])),
@@ -355,7 +368,7 @@ class SupabaseAssignmentRepository:
         try:
             resp = (
                 client.table("assignments")
-                .select("id, teacher_id, course_id, title, description, due_at, total_marks, status")
+                .select("id, teacher_id, course_id, title, description, due_at, total_marks, status, question_mode, programming_language")
                 .eq("status", AssignmentStatus.PUBLISHED.value)
                 .execute()
             )
@@ -368,6 +381,7 @@ class SupabaseAssignmentRepository:
                     client.table("course_enrollments")
                     .select("course_id")
                     .eq("student_id", str(student_id))
+                    .eq("status", "active")
                     .execute()
                 )
                 enrolled = {str(r["course_id"]) for r in (enroll_resp.data or [])}
@@ -380,13 +394,7 @@ class SupabaseAssignmentRepository:
                 assignment_id = UUID(str(row["id"]))
                 course_id = row.get("course_id")
                 questions = questions_by_id.get(assignment_id, [])
-                content = AssignmentContent(
-                    title=row["title"],
-                    instructions=row.get("description"),
-                    due_at=datetime.fromisoformat(row["due_at"]),
-                    total_marks=Decimal(str(row["total_marks"])),
-                    questions=questions,
-                )
+                content = _assignment_content_from_row(row, questions, include_teacher_policies=False)
                 records.append(
                     AssignmentRecord(
                         id=assignment_id,
@@ -450,6 +458,11 @@ class SupabaseAssignmentRepository:
                 "description": content.instructions,
                 "due_at": content.due_at.isoformat(),
                 "total_marks": _db_marks(content.total_marks),
+                "syllabus_text": content.syllabus_text,
+                "rulebook_text": content.rulebook_text,
+                "question_mode": content.question_mode,
+                "programming_language": content.programming_language,
+                "allow_out_of_notes": content.allow_out_of_notes,
                 "updated_at": now_str,
             }
             update_resp = (
@@ -477,6 +490,8 @@ class SupabaseAssignmentRepository:
                     "options": [opt.model_dump() for opt in question.options]
                     if isinstance(question, McqQuestion)
                     else None,
+                    "extra_marks_policy": getattr(question, "extra_marks_policy", "none"),
+                    "extra_marks_cap": float(getattr(question, "extra_marks_cap", 0) or 0),
                 }
                 if position <= len(kept_ids):
                     question_id = kept_ids[position - 1]
@@ -664,10 +679,15 @@ class SupabaseAssignmentRepository:
         if not assignment_ids:
             return grouped
         q_rows: list[dict[str, Any]] = []
+        q_cols = (
+            "id, assignment_id, position, question_type, question_text, marks, instructions, options, extra_marks_policy, extra_marks_cap"
+            if with_keys
+            else "id, assignment_id, position, question_type, question_text, marks, instructions, options"
+        )
         for chunk in _chunks([str(a) for a in assignment_ids], self._IN_CHUNK):
             q_resp = (
                 client.table("assignment_questions")
-                .select("id, assignment_id, position, question_type, question_text, marks, instructions, options")
+                .select(q_cols)
                 .in_("assignment_id", chunk)
                 .order("position")
                 .execute()
@@ -716,4 +736,6 @@ def _question_from_row(r: dict[str, Any], ak: dict[str, Any], *, with_keys: bool
         marks=Decimal(str(r["marks"])),
         instructions=r.get("instructions"),
         expected_answer=ak.get("expected_answer") if with_keys else None,  # never populated for students
+        extra_marks_policy=(r.get("extra_marks_policy") or "none") if with_keys else "none",
+        extra_marks_cap=Decimal(str(r.get("extra_marks_cap") or 0)) if with_keys else Decimal(0),
     )

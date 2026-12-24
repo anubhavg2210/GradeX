@@ -27,6 +27,7 @@ from app.schemas.assignment import (
     ModelAnswer,
     MCQOption,
     QuestionDraft,
+    QuestionPaperParseRequest,
     QuestionType,
     Rubric,
 )
@@ -146,6 +147,72 @@ class AssignmentGenerator:
 
         # 5. Process and assemble draft questions. Malformed questions (e.g. an MCQ without exactly
         # one correct option) are dropped individually instead of failing the whole assignment.
+        return self._assemble_assignment_draft(
+            llm_response=llm_response,
+            course_id=request.course_id,
+            topic=request.topic,
+            total_marks=request.total_marks,
+            context_text=context_text,
+            source_refs=source_refs,
+            grounded=grounded,
+            preserve_question_marks=False,
+            syllabus=request.syllabus,
+        )
+
+    def parse_question_paper(self, request: QuestionPaperParseRequest) -> AssignmentDraft:
+        """Extract structured questions and expected answers from teacher-reviewed paper OCR text."""
+        context_text = (request.course_materials or "").strip()
+        if not context_text and self.retriever is not None and request.course_id != "default":
+            retrieval_res = self.retriever.retrieve(
+                query=f"{request.title or ''} {request.paper_text[:500]}",
+                course_id=request.course_id,
+                top_k=6,
+                similarity_threshold=0.05,
+            )
+            if retrieval_res.chunks:
+                context_text = ContextBuilder.build(retrieval_res.chunks)
+        prompt = prompts.build_question_paper_parse_prompt(
+            paper_text=request.paper_text,
+            total_marks=request.total_marks,
+            course_material=context_text or None,
+            syllabus=request.syllabus,
+            teacher_instructions=request.teacher_instructions,
+        )
+        llm_response = self.gemini_client.generate_structured(
+            prompt=prompt,
+            response_schema=_GeneratedAssignmentResponse,
+            system_instruction=prompts.SYSTEM_INSTRUCTION_GENERATOR,
+        )
+        resolved_total = request.total_marks
+        if resolved_total is None:
+            deduped = [q for q in self._deduplicate_questions(llm_response.questions) if self._is_well_formed(q)]
+            resolved_total = sum(max(0.5, float(q.marks)) for q in deduped) if deduped else 10.0
+        return self._assemble_assignment_draft(
+            llm_response=llm_response,
+            course_id=request.course_id,
+            topic=request.title or llm_response.title or "Uploaded Question Paper",
+            total_marks=resolved_total,
+            context_text=context_text or request.paper_text[:15_000],
+            source_refs=[],
+            grounded=bool(context_text),
+            preserve_question_marks=True,
+            syllabus=request.syllabus,
+        )
+
+    def _assemble_assignment_draft(
+        self,
+        *,
+        llm_response: _GeneratedAssignmentResponse,
+        course_id: str,
+        topic: str,
+        total_marks: float,
+        context_text: str,
+        source_refs: List[SourceReference],
+        grounded: bool,
+        preserve_question_marks: bool,
+        syllabus: Optional[str] = None,
+    ) -> AssignmentDraft:
+        """Assemble validated QuestionDraft objects, generate rubrics concurrently, and reconcile marks."""
         deduplicated = [q for q in self._deduplicate_questions(llm_response.questions) if self._is_well_formed(q)]
         if not deduplicated:
             raise LLMResponseValidationError(
@@ -158,11 +225,16 @@ class AssignmentGenerator:
                 len(llm_response.questions) - len(deduplicated), len(deduplicated),
             )
         assembled_questions: List[QuestionDraft] = []
-        mark_per_question = round(request.total_marks / len(deduplicated), 2) if deduplicated else 1.0
-        q_marks = mark_per_question
+        even_mark = round(total_marks / len(deduplicated), 2) if deduplicated else 1.0
+        per_q_marks = [
+            round(max(0.5, float(q.marks)), 2) if preserve_question_marks and q.marks > 0 else even_mark
+            for q in deduplicated
+        ]
+        if preserve_question_marks and sum(per_q_marks) > 0 and abs(sum(per_q_marks) - total_marks) > 0.05:
+            scale = total_marks / sum(per_q_marks)
+            per_q_marks = [max(0.5, round(m * scale, 2)) for m in per_q_marks]
         q_ids = [f"q_{idx + 1}_{uuid.uuid4().hex[:6]}" for idx in range(len(deduplicated))]
 
-        # Model answers for subjective questions
         model_answers: List[Optional[ModelAnswer]] = []
         for q in deduplicated:
             needs_rubric = q.question_type in (QuestionType.SUBJECTIVE, QuestionType.MIXED)
@@ -176,10 +248,8 @@ class AssignmentGenerator:
                 else None
             )
 
-        # Rubrics are independent LLM calls, so run them concurrently rather than one after another
-        # (each can take tens of seconds on slower/free models).
         def _rubric(i: int) -> Rubric:
-            q, model_ans = deduplicated[i], model_answers[i]
+            q, model_ans, q_marks = deduplicated[i], model_answers[i], per_q_marks[i]
             try:
                 return self.rubric_generator.generate_rubric(
                     question_text=q.question_text,
@@ -187,10 +257,9 @@ class AssignmentGenerator:
                     course_context=context_text,
                     model_answer=model_ans.text if model_ans else None,
                     grounded=grounded,
+                    syllabus=syllabus,
                 )
             except LLMError as exc:
-                # Keep the already-generated question with a basic key-point rubric; the teacher
-                # reviews the DRAFT anyway.
                 logger.warning("Rubric generation failed for %s (%s); using basic rubric", q_ids[i], type(exc).__name__)
                 return RubricGenerator.basic_rubric(q_marks, q.key_points)
 
@@ -205,10 +274,9 @@ class AssignmentGenerator:
 
         for idx, q in enumerate(deduplicated):
             q_id = q_ids[idx]
+            q_marks = per_q_marks[idx]
             model_ans = model_answers[idx]
             q_rubric: Optional[Rubric] = rubrics.get(idx)
-
-            # Check evidence flag
             has_evidence = q.has_sufficient_evidence and grounded
 
             draft_q = QuestionDraft(
@@ -227,19 +295,18 @@ class AssignmentGenerator:
             )
             assembled_questions.append(draft_q)
 
-        # 6. Reconcile question marks to match request.total_marks exactly
-        self._reconcile_assignment_marks(assembled_questions, request.total_marks)
+        self._reconcile_assignment_marks(assembled_questions, total_marks)
 
-        assignment_id = f"asgn_{request.course_id}_{uuid.uuid4().hex[:8]}"
+        assignment_id = f"asgn_{course_id}_{uuid.uuid4().hex[:8]}"
         return AssignmentDraft(
             assignment_id=assignment_id,
-            course_id=request.course_id,
-            topic=request.topic,
-            title=llm_response.title or f"{request.topic} Assignment",
+            course_id=course_id,
+            topic=topic,
+            title=llm_response.title or f"{topic} Assignment",
             instructions=llm_response.instructions or "Complete all questions.",
-            total_marks=request.total_marks,
+            total_marks=total_marks,
             questions=assembled_questions,
-            status="DRAFT",  # Always DRAFT!
+            status="DRAFT",
         )
 
     @staticmethod

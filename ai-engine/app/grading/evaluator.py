@@ -197,6 +197,29 @@ class AnswerEvaluator:
         if request.instructions:
             prompt += f"\n### TEACHER SPECIFIC INSTRUCTIONS:\n{request.instructions}\n"
 
+        if request.rulebook_text and request.rulebook_text.strip():
+            prompt += (
+                "\n### TEACHER GRADING RULEBOOK (MANDATORY - TEACHER ONLY):\n"
+                f"{request.rulebook_text.strip()}\n"
+                "Enforce every marking rule, required/forbidden step, notation constraint, and deduction policy above strictly.\n"
+            )
+
+        if request.syllabus_text and request.syllabus_text.strip():
+            prompt += (
+                "\n### COURSE SYLLABUS SCOPE (TEACHER ONLY):\n"
+                f"{request.syllabus_text.strip()}\n"
+                "Check alignment with this syllabus; note explicitly if any core concept relied on by the student is outside the taught syllabus.\n"
+            )
+
+        if request.question_mode == "programming":
+            lang = request.programming_language or "programming"
+            prompt += (
+                f"\n### PROGRAMMING ANSWER EVALUATION MODE ({lang}, handwritten-on-paper OCR):\n"
+                "- Focus on core logic, algorithm flow, control structures, and correctness at a high level.\n"
+                "- NEGLECT handwritten indentation/whitespace shifts and capital/small letter casing differences (e.g. 'For'/'for', 'Print'/'print', variable casing).\n"
+                "- Do not deduct marks for minor paper-writing/OCR syntax noise unless the underlying logic is broken.\n"
+            )
+
         # Pictures attached to the question (graph, diagram, map...): the model sees them directly, so it can
         # judge answers about shapes, labels and layout that OCR text alone cannot convey.
         images = [
